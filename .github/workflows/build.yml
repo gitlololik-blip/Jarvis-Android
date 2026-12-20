@@ -28,7 +28,6 @@ jobs:
       - name: Install Android SDK
         run: |
           echo "Using preinstalled Android SDK"
-          echo "SDK location: $ANDROID_HOME"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-35" \
             "build-tools;35.0.0"
@@ -36,6 +35,8 @@ jobs:
       - name: Create JARVIS project
         run: |
           mkdir -p app/src/main/java/com/jarvis/voice
+          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/drawable
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -45,14 +46,12 @@ jobs:
                   gradlePluginPortal()
               }
           }
-
           dependencyResolutionManagement {
               repositories {
                   google()
                   mavenCentral()
               }
           }
-
           rootProject.name = 'Jarvis'
           include ':app'
           EOF
@@ -76,8 +75,8 @@ jobs:
                   applicationId 'com.jarvis.voice'
                   minSdk 26
                   targetSdk 35
-                  versionCode 1
-                  versionName '0.1'
+                  versionCode 2
+                  versionName '0.2'
               }
 
               compileOptions {
@@ -87,260 +86,1505 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/res/xml/network_security.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+              <base-config cleartextTrafficPermitted="false" />
+              <domain-config cleartextTrafficPermitted="true">
+                  <domain includeSubdomains="false">127.0.0.1</domain>
+              </domain-config>
+          </network-security-config>
+          EOF
+
+          cat > app/src/main/res/drawable/jarvis_icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#030911"
+                  android:pathData="M0,0 H108 V108 H0 Z"/>
+              <path
+                  android:fillColor="#00394C"
+                  android:strokeColor="#00D9FF"
+                  android:strokeWidth="3"
+                  android:pathData="M54,18 A36,36 0,1 1,53.99 18"/>
+              <path
+                  android:fillColor="#006982"
+                  android:strokeColor="#65E7FF"
+                  android:strokeWidth="2"
+                  android:pathData="M54,28 A26,26 0,1 1,53.99 28"/>
+              <path
+                  android:fillColor="#B4F7FF"
+                  android:pathData="M54,40 A14,14 0,1 1,53.99 40"/>
+          </vector>
+          EOF
+
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
 
               <queries>
                   <intent>
                       <action android:name="android.intent.action.TTS_SERVICE"/>
                   </intent>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService"/>
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
               </queries>
 
               <application
                   android:label="JARVIS"
+                  android:icon="@drawable/jarvis_icon"
                   android:allowBackup="false"
+                  android:networkSecurityConfig="@xml/network_security"
                   android:theme="@android:style/Theme.Material.NoActionBar">
 
                   <activity
                       android:name=".MainActivity"
+                      android:screenOrientation="portrait"
+                      android:windowSoftInputMode="adjustResize"
                       android:exported="true">
-
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
-
                   </activity>
               </application>
           </manifest>
           EOF
 
-          cat > app/src/main/java/com/jarvis/voice/MainActivity.java <<'EOF'
+          cat > app/src/main/java/com/jarvis/voice/CoreView.java <<'EOF'
           package com.jarvis.voice;
 
-          import android.app.Activity;
-          import android.os.Bundle;
-          import android.content.Intent;
-          import android.graphics.Color;
-          import android.graphics.Typeface;
-          import android.graphics.drawable.GradientDrawable;
-          import android.speech.RecognizerIntent;
-          import android.speech.tts.TextToSpeech;
-          import android.view.Gravity;
-          import android.widget.*;
-          import java.util.*;
+          import android.content.Context;
+          import android.graphics.*;
+          import android.os.SystemClock;
+          import android.view.View;
 
-          public class MainActivity extends Activity {
+          public class CoreView extends View {
+              private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private int color = Color.rgb(0, 210, 255);
+              private float energy = 0.2f;
+              private boolean active = true;
 
-              private TextToSpeech tts;
-              private TextView status;
-              private TextView result;
-              private String command = "";
-              private boolean voiceReady = false;
-
-              private int dp(int value) {
-                  return Math.round(value *
-                      getResources().getDisplayMetrics().density);
+              public CoreView(Context c) {
+                  super(c);
               }
 
-              private TextView label(String text, int size, String color) {
-                  TextView view = new TextView(this);
-                  view.setText(text);
-                  view.setTextSize(size);
-                  view.setTextColor(Color.parseColor(color));
-                  view.setGravity(Gravity.CENTER);
-                  view.setPadding(dp(8), dp(12), dp(8), dp(12));
-                  return view;
+              public void state(int c, float e) {
+                  color = c;
+                  energy = e;
+                  invalidate();
               }
 
-              private Button button(String text) {
-                  Button b = new Button(this);
-                  b.setText(text);
-                  b.setTextColor(Color.parseColor("#70E5FF"));
-                  b.setTextSize(17);
-                  b.setAllCaps(false);
-
-                  GradientDrawable bg = new GradientDrawable();
-                  bg.setColor(Color.parseColor("#082232"));
-                  bg.setCornerRadius(dp(24));
-                  bg.setStroke(dp(1), Color.parseColor("#00CFFF"));
-                  b.setBackground(bg);
-
-                  LinearLayout.LayoutParams params =
-                      new LinearLayout.LayoutParams(-1, dp(64));
-                  params.setMargins(dp(8), dp(10), dp(8), dp(10));
-                  b.setLayoutParams(params);
-
-                  return b;
+              public void animateCore(boolean value) {
+                  active = value;
+                  if (value) invalidate();
               }
 
               @Override
-              protected void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
+              protected void onDraw(Canvas canvas) {
+                  super.onDraw(canvas);
 
-                  ScrollView scroll = new ScrollView(this);
+                  float x = getWidth() / 2f;
+                  float y = getHeight() / 2f;
+                  float r = Math.min(x, y) * 0.81f;
+                  if (r < 1) return;
+
+                  float t = (SystemClock.uptimeMillis() % 360000) / 1000f;
+                  float pulse = (float) Math.sin(t * (2 + energy * 5));
+                  float size = r * (0.42f + pulse * 0.035f * (1 + energy));
+
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setShader(new RadialGradient(
+                      x, y, r,
+                      new int[]{
+                          Color.argb(140, Color.red(color),
+                              Color.green(color), Color.blue(color)),
+                          Color.argb(35, Color.red(color),
+                              Color.green(color), Color.blue(color)),
+                          Color.TRANSPARENT
+                      },
+                      new float[]{0f, 0.55f, 1f},
+                      Shader.TileMode.CLAMP
+                  ));
+                  canvas.drawCircle(x, y, r, paint);
+                  paint.setShader(null);
+
+                  paint.setStyle(Paint.Style.STROKE);
+                  paint.setStrokeCap(Paint.Cap.ROUND);
+
+                  for (int i = 0; i < 4; i++) {
+                      float radius = r * (0.58f + i * 0.12f);
+                      RectF rect = new RectF(
+                          x - radius, y - radius,
+                          x + radius, y + radius
+                      );
+
+                      paint.setColor(color);
+                      paint.setAlpha(120 + i * 30);
+                      paint.setStrokeWidth(r * (i == 1 ? 0.035f : 0.012f));
+
+                      float angle = t * (18f + i * 12f)
+                          * (i % 2 == 0 ? 1 : -1) * (1 + energy);
+
+                      for (int j = 0; j < 3; j++) {
+                          canvas.drawArc(rect, angle + j * 120f,
+                              82f + i * 5f, false, paint);
+                      }
+                  }
+
+                  paint.setStrokeWidth(r * 0.009f);
+                  paint.setColor(color);
+                  paint.setAlpha(160);
+
+                  for (int i = 0; i < 72; i++) {
+                      double a = i * Math.PI / 36 + t * 0.13;
+                      float start = r * (i % 6 == 0 ? 0.96f : 1.01f);
+                      float end = r * 1.055f;
+                      canvas.drawLine(
+                          x + (float) Math.cos(a) * start,
+                          y + (float) Math.sin(a) * start,
+                          x + (float) Math.cos(a) * end,
+                          y + (float) Math.sin(a) * end,
+                          paint
+                      );
+                  }
+
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setAlpha(255);
+                  paint.setShader(new RadialGradient(
+                      x, y, size,
+                      new int[]{Color.WHITE, color, Color.TRANSPARENT},
+                      new float[]{0f, 0.35f, 1f},
+                      Shader.TileMode.CLAMP
+                  ));
+                  canvas.drawCircle(x, y, size, paint);
+                  paint.setShader(null);
+
+                  if (active) postInvalidateDelayed(33);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/jarvis/voice/Vault.java <<'EOF'
+          package com.jarvis.voice;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.security.keystore.KeyGenParameterSpec;
+          import android.security.keystore.KeyProperties;
+          import android.util.Base64;
+          import java.nio.charset.StandardCharsets;
+          import java.security.KeyStore;
+          import javax.crypto.Cipher;
+          import javax.crypto.KeyGenerator;
+          import javax.crypto.SecretKey;
+          import javax.crypto.spec.GCMParameterSpec;
+
+          public class Vault {
+              private static final String ALIAS = "jarvis_client_key_v2";
+              private final SharedPreferences prefs;
+
+              public Vault(Context c) {
+                  prefs = c.getSharedPreferences("jarvis_secure", Context.MODE_PRIVATE);
+              }
+
+              private SecretKey key() throws Exception {
+                  KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+                  store.load(null);
+
+                  if (store.containsAlias(ALIAS)) {
+                      return (SecretKey) store.getKey(ALIAS, null);
+                  }
+
+                  KeyGenerator generator = KeyGenerator.getInstance(
+                      KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore"
+                  );
+
+                  generator.init(new KeyGenParameterSpec.Builder(
+                      ALIAS,
+                      KeyProperties.PURPOSE_ENCRYPT |
+                      KeyProperties.PURPOSE_DECRYPT
+                  )
+                      .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                      .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                      .setKeySize(256)
+                      .build());
+
+                  return generator.generateKey();
+              }
+
+              public synchronized void save(String token) throws Exception {
+                  Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                  c.init(Cipher.ENCRYPT_MODE, key());
+
+                  byte[] data = c.doFinal(token.getBytes(StandardCharsets.UTF_8));
+
+                  boolean saved = prefs.edit()
+                      .putString("data", Base64.encodeToString(data, Base64.NO_WRAP))
+                      .putString("iv", Base64.encodeToString(c.getIV(), Base64.NO_WRAP))
+                      .commit();
+
+                  if (!saved) throw new Exception("Storage error");
+              }
+
+              public synchronized String read() throws Exception {
+                  String data = prefs.getString("data", "");
+                  String iv = prefs.getString("iv", "");
+
+                  if (data.isEmpty() || iv.isEmpty()) return "";
+
+                  Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                  c.init(Cipher.DECRYPT_MODE, key(),
+                      new GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)));
+
+                  return new String(
+                      c.doFinal(Base64.decode(data, Base64.NO_WRAP)),
+                      StandardCharsets.UTF_8
+                  );
+              }
+
+              public synchronized void clear() {
+                  prefs.edit().clear().apply();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/jarvis/voice/Bridge.java <<'EOF'
+          package com.jarvis.voice;
+
+          import org.json.JSONObject;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.Proxy;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+
+          public class Bridge {
+              private static final String BASE = "http://127.0.0.1:8766";
+
+              public static class Reply {
+                  public int code;
+                  public String body = "";
+                  public String job = "";
+                  public String status = "";
+              }
+
+              private static String clean(String s) {
+                  return s == null ? "" : s.trim();
+              }
+
+              public static Reply request(
+                  String method,
+                  String path,
+                  String token,
+                  String body,
+                  boolean json
+              ) throws Exception {
+                  HttpURLConnection c = (HttpURLConnection)
+                      new URL(BASE + path).openConnection(Proxy.NO_PROXY);
+
+                  try {
+                      c.setInstanceFollowRedirects(false);
+                      c.setUseCaches(false);
+                      c.setConnectTimeout(3500);
+                      c.setReadTimeout(15000);
+                      c.setRequestMethod(method);
+                      c.setRequestProperty("Connection", "close");
+
+                      if (token != null && !token.isEmpty()) {
+                          c.setRequestProperty("X-Token", token);
+                      }
+
+                      if (body != null) {
+                          byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                          c.setDoOutput(true);
+                          c.setFixedLengthStreamingMode(bytes.length);
+                          c.setRequestProperty("Content-Type",
+                              json ? "application/json; charset=utf-8"
+                                   : "text/plain; charset=utf-8");
+
+                          try (OutputStream out = c.getOutputStream()) {
+                              out.write(bytes);
+                          }
+                      }
+
+                      Reply r = new Reply();
+                      r.code = c.getResponseCode();
+                      r.job = clean(c.getHeaderField("X-Job-Id"));
+                      r.status = clean(c.getHeaderField("X-Status"));
+
+                      InputStream in = r.code >= 400
+                          ? c.getErrorStream() : c.getInputStream();
+
+                      if (in != null) {
+                          try (InputStream input = in;
+                               ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                              byte[] buf = new byte[4096];
+                              int n;
+
+                              while ((n = input.read(buf)) != -1) {
+                                  if (output.size() + n > 524288) {
+                                      throw new IOException("Response too large");
+                                  }
+                                  output.write(buf, 0, n);
+                              }
+
+                              r.body = new String(
+                                  output.toByteArray(), StandardCharsets.UTF_8
+                              );
+                          }
+                      }
+                      return r;
+                  } finally {
+                      c.disconnect();
+                  }
+              }
+
+              public static JSONObject health() throws Exception {
+                  Reply r = request("GET", "/health", "", null, false);
+                  if (r.code != 200) throw new IOException("Health");
+                  JSONObject o = new JSONObject(r.body);
+                  if (!o.optBoolean("ok", false)) throw new IOException("Not ready");
+                  return o;
+              }
+
+              public static boolean textOnly(JSONObject h) {
+                  JSONObject tools = h.optJSONObject("tools");
+                  return tools != null
+                      && Boolean.FALSE.equals(tools.opt("enabled"))
+                      && Boolean.FALSE.equals(tools.opt("mcp"))
+                      && "plan".equals(tools.optString("mode", h.optString("mode")));
+              }
+
+              public static boolean auth(String token) throws Exception {
+                  Reply r = request("GET", "/auth/check", token, null, false);
+                  return r.code == 200 &&
+                      new JSONObject(r.body).optBoolean("ok", false);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/jarvis/voice/MainActivity.java <<'EOF'
+          package com.jarvis.voice;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.*;
+          import android.speech.*;
+          import android.speech.tts.*;
+          import android.text.InputFilter;
+          import android.text.InputType;
+          import android.view.*;
+          import android.widget.*;
+
+          import org.json.JSONObject;
+
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+          import java.util.concurrent.*;
+          import java.nio.charset.StandardCharsets;
+
+          public class MainActivity extends Activity {
+              private final int CYAN = Color.rgb(73, 222, 255);
+              private final int GREEN = Color.rgb(65, 235, 164);
+              private final int ORANGE = Color.rgb(255, 172, 62);
+              private final int RED = Color.rgb(255, 85, 110);
+              private final int PURPLE = Color.rgb(164, 100, 255);
+              private final int MUTED = Color.rgb(114, 148, 167);
+              private final int BG = Color.rgb(3, 8, 15);
+              private final int PANEL = Color.rgb(10, 25, 39);
+
+              private final Locale ru = new Locale("ru", "RU");
+
+              private TextView status, connection, answer;
+              private EditText input;
+              private CoreView core;
+              private TextToSpeech tts;
+              private SpeechRecognizer recognizer;
+              private Vault vault;
+              private SharedPreferences prefs;
+              private ScrollView scroll;
+
+              private boolean voiceReady;
+              private boolean listening;
+              private boolean busy;
+              private boolean destroyed;
+
+              private volatile String job = "";
+              private volatile boolean stopRequested;
+              private volatile boolean cancelSent;
+              private volatile int generation;
+              private int speechId;
+
+              private final ExecutorService pool =
+                  Executors.newFixedThreadPool(4);
+
+              private int dp(int n) {
+                  return Math.round(n * getResources().getDisplayMetrics().density);
+              }
+
+              private GradientDrawable shape(int color, int border, int radius) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(dp(radius));
+                  g.setStroke(dp(1), border);
+                  return g;
+              }
+
+              private TextView label(String s, int size, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(size);
+                  t.setTextColor(color);
+                  t.setGravity(Gravity.CENTER);
+                  t.setPadding(dp(5), dp(5), dp(5), dp(5));
+                  return t;
+              }
+
+              private Button button(String text, View.OnClickListener listener) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setTextSize(14);
+                  b.setTextColor(CYAN);
+                  b.setBackground(shape(PANEL, Color.rgb(23, 94, 119), 17));
+                  b.setOnClickListener(listener);
+                  b.setMinHeight(dp(50));
+                  b.setMinimumHeight(dp(50));
+                  return b;
+              }
+
+              private void add(LinearLayout p, View v, int height, int margin) {
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                      -1, height < 0 ? -2 : dp(height)
+                  );
+                  lp.setMargins(0, dp(margin), 0, 0);
+                  p.addView(v, lp);
+              }
+
+              private LinearLayout row() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.HORIZONTAL);
+                  l.setGravity(Gravity.CENTER);
+                  return l;
+              }
+
+              private void cell(LinearLayout l, View v) {
+                  LinearLayout.LayoutParams lp =
+                      new LinearLayout.LayoutParams(0, -2, 1);
+                  lp.setMargins(dp(3), 0, dp(3), 0);
+                  l.addView(v, lp);
+              }
+
+              private void ui(Runnable r) {
+                  runOnUiThread(() -> {
+                      if (!destroyed && !isFinishing()) r.run();
+                  });
+              }
+
+              private void state(String text, int c, float energy) {
+                  status.setText(text);
+                  status.setTextColor(c);
+                  core.state(c, energy);
+              }
+
+              private void link(String text, int c) {
+                  connection.setText("●  " + text);
+                  connection.setTextColor(c);
+              }
+
+              @Override
+              protected void onCreate(Bundle saved) {
+                  super.onCreate(saved);
+
+                  vault = new Vault(this);
+                  prefs = getSharedPreferences("settings", MODE_PRIVATE);
+
+                  getWindow().setStatusBarColor(BG);
+                  getWindow().setNavigationBarColor(BG);
+
+                  scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(BG);
                   scroll.setFillViewport(true);
-                  scroll.setBackgroundColor(Color.parseColor("#030911"));
 
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
-                  root.setGravity(Gravity.CENTER);
-                  root.setPadding(dp(26), dp(48), dp(26), dp(48));
+                  root.setGravity(Gravity.CENTER_HORIZONTAL);
+                  root.setPadding(dp(18), dp(12), dp(18), dp(30));
 
-                  TextView title = label("J A R V I S", 32, "#70E5FF");
-                  title.setTypeface(Typeface.DEFAULT_BOLD);
-                  root.addView(title);
+                  scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+                      v.setPadding(0, insets.getSystemWindowInsetTop(),
+                          0, insets.getSystemWindowInsetBottom());
+                      return insets;
+                  });
 
-                  root.addView(label(
-                      "VOICE ASSISTANT  /  V0.1", 12, "#487D99"));
-
-                  TextView core = label("◉", 100, "#00D9FF");
-                  root.addView(core);
-
-                  status = label("Ожидаю команды", 18, "#8EDFFF");
-                  root.addView(status);
-
-                  result = label(
-                      "Нажмите на микрофон и произнесите команду",
-                      16, "#A6B8C9");
-                  root.addView(result);
-
-                  Button mic = button("🎙  Говорить");
-                  mic.setOnClickListener(v -> listen());
-                  root.addView(mic);
-
-                  Button send = button("Передать команду");
-                  send.setOnClickListener(v -> shareCommand());
-                  root.addView(send);
-
-                  Button test = button("Проверить голос");
-                  test.setOnClickListener(v ->
-                      speak("Здравствуйте, сэр. Я Джарвис. Системы готовы."));
-                  root.addView(test);
-
-                  root.addView(label(
-                      "JARVIS  •  ANDROID", 12, "#487D99"));
-
-                  scroll.addView(root);
+                  scroll.addView(root, new ScrollView.LayoutParams(-1, -2));
                   setContentView(scroll);
 
-                  tts = new TextToSpeech(this, code -> {
-                      if (code == TextToSpeech.SUCCESS) {
-                          int language = tts.setLanguage(
-                              Locale.forLanguageTag("ru-RU"));
-                          voiceReady = language >= 0;
-                          tts.setSpeechRate(1.0f);
-                          tts.setPitch(0.85f);
+                  TextView title = label("J A R V I S", 30, CYAN);
+                  title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                  add(root, title, -1, 8);
 
-                          if (!voiceReady) {
-                              status.setText("Установите русский голос TTS");
-                          }
-                      } else {
-                          status.setText("Озвучивание недоступно");
+                  add(root, label("PERSONAL ASSISTANT   /   V 0.2", 11, MUTED), -1, 0);
+
+                  connection = label("●  Проверяю сервер", 13, ORANGE);
+                  add(root, connection, -1, 5);
+
+                  core = new CoreView(this);
+                  core.setOnClickListener(v -> listen());
+                  add(root, core, 210, 3);
+
+                  status = label("Ожидаю команды", 19, CYAN);
+                  status.setTypeface(Typeface.DEFAULT_BOLD);
+                  add(root, status, -1, 0);
+
+                  answer = label("Здравствуйте, сэр. Системы готовы.", 16,
+                      Color.rgb(213, 238, 248));
+                  answer.setBackground(shape(PANEL, Color.rgb(18, 55, 75), 18));
+                  answer.setPadding(dp(15), dp(16), dp(15), dp(16));
+                  answer.setTextIsSelectable(true);
+                  add(root, answer, -1, 12);
+
+                  input = new EditText(this);
+                  input.setTextColor(Color.WHITE);
+                  input.setHintTextColor(MUTED);
+                  input.setHint("Введите команду или нажмите микрофон");
+                  input.setTextSize(15);
+                  input.setMaxLines(5);
+                  input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                  input.setBackground(shape(PANEL, Color.rgb(34, 86, 107), 16));
+                  input.setPadding(dp(14), dp(13), dp(14), dp(13));
+                  input.setFilters(new InputFilter[]{
+                      new InputFilter.LengthFilter(8000)
+                  });
+                  add(root, input, -1, 12);
+
+                  LinearLayout a = row();
+                  cell(a, button("🎙  Говорить", v -> listen()));
+                  cell(a, button("Выполнить", v -> process()));
+                  add(root, a, -1, 12);
+
+                  Button ai = button("✦  Спросить ИИ", v -> askAI());
+                  ai.setTextColor(Color.rgb(200, 165, 255));
+                  ai.setBackground(shape(Color.rgb(28, 18, 46), PURPLE, 17));
+                  add(root, ai, -1, 10);
+
+                  LinearLayout b = row();
+                  cell(b, button("■  Тишина", v -> silence()));
+                  cell(b, button("Отменить задачу", v -> cancel()));
+                  add(root, b, -1, 10);
+
+                  LinearLayout c = row();
+                  cell(c, button("⚙  Настройки", v -> settings()));
+                  cell(c, button("Проверить связь", v -> check()));
+                  add(root, c, -1, 10);
+
+                  add(root, label("JARVIS  •  ANDROID  •  TEXT MODE", 11, MUTED),
+                      -1, 14);
+
+                  root.setFocusableInTouchMode(true);
+                  root.requestFocus();
+
+                  tts = new TextToSpeech(this, result -> {
+                      if (result == TextToSpeech.SUCCESS && tts != null) {
+                          voiceReady = tts.setLanguage(ru) >= 0;
+                          applyVoice();
+
+                          tts.setOnUtteranceProgressListener(
+                              new UtteranceProgressListener() {
+                                  @Override
+                                  public void onStart(String id) {}
+
+                                  @Override
+                                  public void onDone(String id) {
+                                      finishSpeech(id);
+                                  }
+
+                                  @Override
+                                  public void onError(String id) {
+                                      finishSpeech(id);
+                                  }
+                              }
+                          );
+                      }
+                  });
+
+                  check();
+              }
+
+              private void applyVoice() {
+                  if (tts == null) return;
+                  tts.setSpeechRate(prefs.getFloat("rate", 1.0f));
+                  tts.setPitch(prefs.getFloat("pitch", 0.85f));
+              }
+
+              private void finishSpeech(String id) {
+                  ui(() -> {
+                      if (id.equals("speech" + speechId)
+                          && !busy && !listening) {
+                          state("Ожидаю команды", CYAN, 0.2f);
                       }
                   });
               }
 
               private void speak(String text) {
-                  status.setText(text);
+                  answer.setText(text);
 
-                  if (voiceReady) {
-                      tts.speak(text,
-                          TextToSpeech.QUEUE_FLUSH, null, "jarvis");
+                  if (!voiceReady || tts == null) {
+                      state("Ответ готов", GREEN, 0.3f);
+                      return;
+                  }
+
+                  int limit = Math.min(3500, TextToSpeech.getMaxSpeechInputLength());
+                  String spoken = text.length() > limit
+                      ? text.substring(0, limit) : text;
+
+                  state("Говорю", CYAN, 0.85f);
+                  speechId++;
+                  int result = tts.speak(spoken, TextToSpeech.QUEUE_FLUSH,
+                      null, "speech" + speechId);
+
+                  if (result == TextToSpeech.ERROR) {
+                      state("Не удалось озвучить ответ", ORANGE, 0.2f);
+                  }
+              }
+
+              private void silence() {
+                  speechId++;
+                  if (tts != null) tts.stop();
+
+                  if (recognizer != null && listening) {
+                      listening = false;
+                      recognizer.cancel();
+                  }
+
+                  if (!busy) {
+                      state("Ожидаю команды", CYAN, 0.2f);
                   }
               }
 
               private void listen() {
-                  if (tts != null) tts.stop();
+                  if (busy) {
+                      toast("Сначала дождитесь ответа или отмените задание");
+                      return;
+                  }
 
-                  Intent intent = new Intent(
-                      RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  if (listening) {
+                      if (recognizer != null) recognizer.stopListening();
+                      return;
+                  }
 
-                  intent.putExtra(
-                      RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                      RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                      != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(
+                          new String[]{Manifest.permission.RECORD_AUDIO}, 21
+                      );
+                      return;
+                  }
 
-                  intent.putExtra(
-                      RecognizerIntent.EXTRA_LANGUAGE, "ru-RU");
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      state("Распознавание недоступно", RED, 0.2f);
+                      answer.setText("Проверьте системную службу распознавания речи.");
+                      return;
+                  }
 
-                  intent.putExtra(
-                      RecognizerIntent.EXTRA_PROMPT, "Слушаю, сэр");
+                  silence();
+
+                  if (recognizer != null) {
+                      recognizer.destroy();
+                      recognizer = null;
+                  }
 
                   try {
-                      status.setText("Слушаю...");
-                      startActivityForResult(intent, 100);
+                      recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                      final SpeechRecognizer current = recognizer;
+
+                      recognizer.setRecognitionListener(new RecognitionListener() {
+                          @Override
+                          public void onReadyForSpeech(Bundle b) {
+                              if (current != recognizer || !listening) return;
+                              state("Слушаю, сэр", CYAN, 0.9f);
+                          }
+
+                          @Override
+                          public void onBeginningOfSpeech() {}
+
+                          @Override
+                          public void onRmsChanged(float rms) {
+                              if (current == recognizer && listening) {
+                                  core.state(CYAN, Math.max(0.25f,
+                                      Math.min(1.4f, rms / 7f)));
+                              }
+                          }
+
+                          @Override
+                          public void onBufferReceived(byte[] b) {}
+
+                          @Override
+                          public void onEndOfSpeech() {
+                              if (current == recognizer && listening) {
+                                  state("Распознаю речь", PURPLE, 0.7f);
+                              }
+                          }
+
+                          @Override
+                          public void onError(int error) {
+                              if (current != recognizer || !listening) return;
+
+                              listening = false;
+                              String message;
+
+                              switch (error) {
+                                  case SpeechRecognizer.ERROR_NO_MATCH:
+                                  case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                                      message = "Не расслышал, сэр.";
+                                      break;
+                                  case SpeechRecognizer.ERROR_NETWORK:
+                                  case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
+                                      message = "Ошибка сети распознавания.";
+                                      break;
+                                  case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
+                                      message = "Микрофон занят.";
+                                      break;
+                                  case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                                      message = "Нет доступа к микрофону.";
+                                      break;
+                                  default:
+                                      message = "Ошибка распознавания: " + error;
+                              }
+
+                              state("Повторите команду", ORANGE, 0.2f);
+                              answer.setText(message);
+                          }
+
+                          @Override
+                          public void onResults(Bundle b) {
+                              if (current != recognizer || !listening) return;
+
+                              listening = false;
+
+                              ArrayList<String> list = b.getStringArrayList(
+                                  SpeechRecognizer.RESULTS_RECOGNITION
+                              );
+
+                              if (list == null || list.isEmpty()) {
+                                  state("Не расслышал", ORANGE, 0.2f);
+                                  return;
+                              }
+
+                              input.setText(list.get(0));
+                              process();
+                          }
+
+                          @Override
+                          public void onPartialResults(Bundle b) {
+                              if (current != recognizer || !listening) return;
+
+                              ArrayList<String> list = b.getStringArrayList(
+                                  SpeechRecognizer.RESULTS_RECOGNITION
+                              );
+
+                              if (list != null && !list.isEmpty()) {
+                                  input.setText(list.get(0));
+                              }
+                          }
+
+                          @Override
+                          public void onEvent(int event, Bundle b) {}
+                      });
+
+                      Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+
+                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU");
+                      i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                      i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+
+                      listening = true;
+                      input.setText("");
+                      state("Слушаю, сэр", CYAN, 0.9f);
+                      recognizer.startListening(i);
+
                   } catch (Exception e) {
-                      status.setText("Распознавание речи недоступно");
+                      listening = false;
+                      state("Микрофон недоступен", RED, 0.2f);
                   }
               }
 
               @Override
-              protected void onActivityResult(
-                  int requestCode, int resultCode, Intent data) {
+              public void onRequestPermissionsResult(
+                  int request, String[] permissions, int[] grants
+              ) {
+                  super.onRequestPermissionsResult(request, permissions, grants);
 
-                  super.onActivityResult(requestCode, resultCode, data);
-
-                  if (requestCode != 100) return;
-
-                  if (resultCode != RESULT_OK || data == null) {
-                      status.setText("Ожидаю команды");
-                      return;
-                  }
-
-                  ArrayList<String> list =
-                      data.getStringArrayListExtra(
-                          RecognizerIntent.EXTRA_RESULTS);
-
-                  if (list == null || list.isEmpty()) {
-                      status.setText("Повторите команду");
-                      return;
-                  }
-
-                  command = list.get(0);
-                  result.setText(command);
-
-                  String text = command.toLowerCase(Locale.ROOT)
-                      .replaceFirst("^джарвис[ ,]*", "")
-                      .trim();
-
-                  if (text.isEmpty() || text.equals("привет")) {
-                      speak("Слушаю, сэр");
-                  } else if (text.contains("который час")
-                      || text.contains("сколько времени")) {
-
-                      String time = new java.text.SimpleDateFormat(
-                          "HH:mm", Locale.forLanguageTag("ru-RU"))
-                          .format(new Date());
-
-                      speak("Сэр, сейчас " + time);
-
-                  } else if (text.contains("кто ты")) {
-                      speak("Я Джарвис, ваш персональный помощник");
-                  } else {
-                      speak("Команда распознана");
+                  if (request == 21 && grants.length > 0
+                      && grants[0] == PackageManager.PERMISSION_GRANTED) {
+                      listen();
+                  } else if (request == 21) {
+                      answer.setText("Для голосового ввода разрешите доступ к микрофону.");
                   }
               }
 
-              private void shareCommand() {
-                  if (command.isEmpty()) {
-                      speak("Сначала произнесите команду");
+              private String normalize(String s) {
+                  return s.toLowerCase(ru)
+                      .replace('ё', 'е')
+                      .replaceAll("[^\\p{L}\\p{N} ]", " ")
+                      .replaceAll("\\s+", " ")
+                      .trim();
+              }
+
+              private void process() {
+                  if (busy || listening) return;
+
+                  String raw = input.getText().toString().trim();
+                  if (raw.isEmpty()) {
+                      toast("Сначала произнесите или введите команду");
                       return;
                   }
 
-                  Intent share = new Intent(Intent.ACTION_SEND);
-                  share.setType("text/plain");
-                  share.putExtra(Intent.EXTRA_TEXT, command);
+                  String text = normalize(raw)
+                      .replaceFirst("^арвис(?:\\s+|$)", "").trim();
 
-                  startActivity(Intent.createChooser(
-                      share, "Передать команду"));
+                  if (text.isEmpty()) {
+                      speak("Слушаю, сэр.");
+                  } else if (text.matches("привет|здравствуй|здравствуйте|добрый день|доброе утро|добрый вечер")) {
+                      speak("Здравствуйте, сэр. Чем могу помочь?");
+                  } else if (text.matches("как ты|как дела|как у тебя дела|как жизнь")) {
+                      speak("Все системы функционируют штатно, сэр.");
+                  } else if (text.matches("кто ты|как тебя зовут|представься")) {
+                      speak("Я Джарвис, ваш персональный голосовой помощник.");
+                  } else if (text.matches("спасибо|благодарю|спасибо тебе")) {
+                      speak("Всегда к вашим услугам, сэр.");
+                  } else if (text.matches("пока|до свидания|спокойной ночи")) {
+                      speak("До встречи, сэр.");
+                  } else if (text.matches("сколько времени|который час|время|сколько сейчас времени|назови время")) {
+                      String time = new SimpleDateFormat("HH:mm", ru).format(new Date());
+                      speak("Сэр, сейчас " + time);
+                  } else if (text.matches("какая сегодня дата|какое сегодня число|сегодняшняя дата|дата|какой сегодня день|какой сегодня день недели")) {
+                      String date = new SimpleDateFormat(
+                          "EEEE, d MMMM yyyy", ru
+                      ).format(new Date());
+                      speak("Сэр, сегодня " + date + " года.");
+                  } else if (text.matches("заряд|какой заряд|сколько заряда|уровень заряда|сколько процентов|какой заряд батареи|сколько осталось заряда")) {
+                      BatteryManager manager =
+                          (BatteryManager) getSystemService(BATTERY_SERVICE);
+                      int p = manager.getIntProperty(
+                          BatteryManager.BATTERY_PROPERTY_CAPACITY
+                      );
+
+                      if (p >= 0 && p <= 100) {
+                          speak("Сэр, уровень заряда " + p + " процентов.");
+                      } else {
+                          speak("Не удалось определить заряд батареи.");
+                      }
+                  } else if (text.matches("остановись|стоп|замолчи|тишина")) {
+                      silence();
+                  } else if (text.startsWith("открой ")
+                      || text.startsWith("запусти ")
+                      || text.startsWith("включи приложение ")) {
+
+                      String name = text.replaceFirst(
+                          "^(открой|запусти|включи приложение)\\s+", ""
+                      );
+
+                      openApp(name);
+
+                  } else if (text.equals("проверь связь")
+                      || text.equals("проверь подключение")) {
+                      check();
+                  } else {
+                      state("Команда распознана", CYAN, 0.3f);
+                      answer.setText("Для ответа нейросети нажмите «Спросить ИИ».");
+                  }
+              }
+
+              private void openApp(String name) {
+                  if (name.equals("настройки")
+                      || name.equals("настройки телефона")) {
+                      try {
+                          startActivity(new Intent(
+                              android.provider.Settings.ACTION_SETTINGS
+                          ));
+                          speak("Открываю настройки, сэр.");
+                      } catch (Exception e) {
+                          speak("Не удалось открыть настройки.");
+                      }
+                      return;
+                  }
+
+                  Map<String, String> aliases = new HashMap<>();
+                  aliases.put("телеграм", "telegram");
+                  aliases.put("телеграмм", "telegram");
+                  aliases.put("тг", "telegram");
+                  aliases.put("вконтакте", "vk");
+                  aliases.put("вк", "vk");
+                  aliases.put("ютуб", "youtube");
+                  aliases.put("ютюб", "youtube");
+                  aliases.put("ватсап", "whatsapp");
+                  aliases.put("ватсапп", "whatsapp");
+                  aliases.put("инстаграм", "instagram");
+                  aliases.put("тикток", "tiktok");
+                  aliases.put("хром", "chrome");
+
+                  String target = aliases.getOrDefault(name, name);
+
+                  Intent query = new Intent(Intent.ACTION_MAIN);
+                  query.addCategory(Intent.CATEGORY_LAUNCHER);
+
+                  PackageManager pm = getPackageManager();
+                  List<ResolveInfo> apps = pm.queryIntentActivities(query, 0);
+                  List<ResolveInfo> matches = new ArrayList<>();
+
+                  for (ResolveInfo info : apps) {
+                      String title = normalize(info.loadLabel(pm).toString());
+                      String pkg = info.activityInfo.packageName;
+
+                      boolean match = title.equals(target) || title.equals(name);
+
+                      if (target.equals("telegram") && pkg.equals("org.telegram.messenger"))
+                          match = true;
+                      if (target.equals("vk") && pkg.equals("com.vkontakte.android"))
+                          match = true;
+                      if (target.equals("калькулятор") && title.equals("calculator"))
+                          match = true;
+                      if (target.equals("калькулятор")
+                          && pkg.endsWith(".calculator")) match = true;
+
+                      if (match && !pkg.equals(getPackageName())) matches.add(info);
+                  }
+
+                  if (matches.isEmpty()) {
+                      speak("Не нашёл приложение " + name + ", сэр.");
+                      return;
+                  }
+
+                  if (matches.size() == 1) {
+                      launch(matches.get(0));
+                      return;
+                  }
+
+                  String[] names = new String[matches.size()];
+
+                  for (int i = 0; i < matches.size(); i++) {
+                      names[i] = matches.get(i).loadLabel(pm).toString()
+                          + "\n" + matches.get(i).activityInfo.packageName;
+                  }
+
+                  new AlertDialog.Builder(this)
+                      .setTitle("Выберите приложение")
+                      .setItems(names, (d, i) -> launch(matches.get(i)))
+                      .show();
+              }
+
+              private void launch(ResolveInfo info) {
+                  try {
+                      Intent i = new Intent(Intent.ACTION_MAIN);
+                      i.addCategory(Intent.CATEGORY_LAUNCHER);
+                      i.setComponent(new ComponentName(
+                          info.activityInfo.packageName,
+                          info.activityInfo.name
+                      ));
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      startActivity(i);
+                      speak("Открываю, сэр.");
+                  } catch (Exception e) {
+                      speak("Не удалось запустить приложение.");
+                  }
+              }
+
+              private void check() {
+                  link("Проверяю подключение", ORANGE);
+
+                  pool.execute(() -> {
+                      try {
+                          JSONObject h = Bridge.health();
+
+                          if (!Bridge.textOnly(h)) {
+                              ui(() -> link("Проверьте режим сервера", ORANGE));
+                              return;
+                          }
+
+                          String token = vault.read();
+
+                          if (token.isEmpty()) {
+                              ui(() -> link("Сервер доступен • Нужно сопряжение", ORANGE));
+                              return;
+                          }
+
+                          boolean ok = Bridge.auth(token);
+
+                          ui(() -> link(
+                              ok ? "ASTER ONLINE • Текстовый режим"
+                                 : "Требуется повторное сопряжение",
+                              ok ? GREEN : ORANGE
+                          ));
+
+                      } catch (Exception e) {
+                          ui(() -> link("Нет связи с AsterDroid", RED));
+                      }
+                  });
+              }
+
+              private void pair(String code) {
+                  if (!code.matches("[0-9]{6}")) {
+                      toast("Введите ровно 6 цифр");
+                      return;
+                  }
+
+                  link("Выполняю сопряжение", ORANGE);
+
+                  pool.execute(() -> {
+                      try {
+                          JSONObject h = Bridge.health();
+                          JSONObject pairing = h.optJSONObject("pairing");
+
+                          if (!Bridge.textOnly(h) || pairing == null
+                              || !pairing.optBoolean("supported", false)) {
+                              ui(() -> link("Несовместимый режим сервера", RED));
+                              return;
+                          }
+
+                          JSONObject body = new JSONObject();
+                          body.put("code", code);
+                          body.put("name", "JARVIS.apk");
+
+                          Bridge.Reply r = Bridge.request(
+                              "POST", "/pair", "", body.toString(), true
+                          );
+
+                          if (r.code == 401) {
+                              ui(() -> {
+                                  link("Код не принят", RED);
+                                  answer.setText("Код неверный, истёк или попытки исчерпаны.");
+                              });
+                              return;
+                          }
+
+                          if (r.code != 200) throw new Exception();
+
+                          JSONObject result = new JSONObject(r.body);
+                          String token = result.optString("token", "");
+
+                          if (!result.optBoolean("ok", false)
+                              || !token.matches("[A-Za-z0-9_-]{32,128}")) {
+                              throw new Exception();
+                          }
+
+                          vault.save(token);
+
+                          if (!Bridge.auth(token)) throw new Exception();
+
+                          ui(() -> {
+                              link("ASTER ONLINE • Текстовый режим", GREEN);
+                              speak("Связь установлена, сэр.");
+                          });
+
+                      } catch (Exception e) {
+                          ui(() -> {
+                              link("Ошибка сопряжения", RED);
+                              answer.setText("Проверьте сервер и авторизацию. Код автоматически не отправлялся повторно.");
+                          });
+                      }
+                  });
+              }
+
+              private void askAI() {
+                  if (busy || listening) {
+                      toast("Система занята");
+                      return;
+                  }
+
+                  String raw = input.getText().toString().trim();
+
+                  if (raw.isEmpty()) {
+                      toast("Введите вопрос");
+                      return;
+                  }
+
+                  if (raw.getBytes(StandardCharsets.UTF_8).length > 16384) {
+                      toast("Слишком длинный запрос");
+                      return;
+                  }
+
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      android.app.KeyguardManager km =
+                          (android.app.KeyguardManager)
+                          getSystemService(KEYGUARD_SERVICE);
+
+                      if (km != null && km.isDeviceLocked()) {
+                          toast("Разблокируйте телефон");
+                          return;
+                      }
+                  }
+
+                  silence();
+
+                  busy = true;
+                  stopRequested = false;
+                  cancelSent = false;
+                  job = "";
+                  final int current = ++generation;
+
+                  state("Обрабатываю запрос", PURPLE, 1f);
+                  answer.setText("Ожидаю ответ AsterDroid…");
+
+                  pool.execute(() -> {
+                      boolean posted = false;
+
+                      try {
+                          String token = vault.read();
+
+                          if (token.isEmpty()) {
+                              finish(current, "Сначала выполните сопряжение в настройках.", false);
+                              return;
+                          }
+
+                          JSONObject h = Bridge.health();
+
+                          if (!Bridge.textOnly(h)) {
+                              finish(current, "Сервер не в проверенном текстовом режиме.", false);
+                              return;
+                          }
+
+                          if (!Bridge.auth(token)) {
+                              finish(current, "Авторизация отклонена. Проверьте сопряжение.", false);
+                              return;
+                          }
+
+                          if (stopRequested) {
+                              finish(current, "Запрос не отправлен.", false);
+                              return;
+                          }
+
+                          posted = true;
+
+                          Bridge.Reply accepted = Bridge.request(
+                              "POST", "/cmd", token, raw, false
+                          );
+
+                          if (accepted.code == 401) {
+                              finish(current, "Сервер отклонил авторизацию.", false);
+                              return;
+                          }
+
+                          if (accepted.code == 413) {
+                              finish(current, "Запрос слишком длинный.", false);
+                              return;
+                          }
+
+                          if (accepted.code != 200
+                              || !accepted.job.matches("[A-Za-z0-9_-]{1,128}")) {
+                              finish(current,
+                                  "Сервер занят или не выдал номер задания. Повтор автоматически не выполнялся.",
+                                  false);
+                              return;
+                          }
+
+                          job = accepted.job;
+                          final String id = job;
+
+                          if (stopRequested) sendCancel(current, id);
+
+                          long deadline = SystemClock.elapsedRealtime() + 330000L;
+
+                          while (current == generation
+                              && SystemClock.elapsedRealtime() < deadline) {
+
+                              Bridge.Reply r = Bridge.request(
+                                  "GET", "/result?id=" + id + "&wait=8",
+                                  token, null, false
+                              );
+
+                              if (r.code == 202 || r.code == 204) {
+                                  Thread.sleep(300);
+                                  continue;
+                              }
+
+                              if (r.code == 401) {
+                                  finish(current, "Авторизация отклонена.", false);
+                                  return;
+                              }
+
+                              if (r.code != 200) {
+                                  finish(current,
+                                      "Не удалось получить результат. HTTP " + r.code,
+                                      false);
+                                  return;
+                              }
+
+                              if ("cancelled".equals(r.status)) {
+                                  finish(current, "Задание отменено, сэр.", true);
+                                  return;
+                              }
+
+                              if ("error".equals(r.status)) {
+                                  finish(current,
+                                      "Ошибка AsterDroid. Проверьте доступность модели и её лимиты.",
+                                      false);
+                                  return;
+                              }
+
+                              if ("done".equals(r.status) && !r.body.trim().isEmpty()) {
+                                  finish(current, r.body.trim(), true);
+                                  return;
+                              }
+
+                              finish(current, "Получен неподтверждённый результат.", false);
+                              return;
+                          }
+
+                          finish(current,
+                              "Истекло время ожидания. Завершение задания не подтверждено.",
+                              false);
+
+                      } catch (Exception e) {
+                          finish(current,
+                              posted
+                                  ? "Связь прервалась. Задание могло быть принято. Повтор автоматически не выполнялся."
+                                  : "Не удалось подключиться к AsterDroid.",
+                              false);
+                      }
+                  });
+              }
+
+              private void finish(int current, String text, boolean success) {
+                  ui(() -> {
+                      if (current != generation) return;
+
+                      busy = false;
+                      job = "";
+                      generation++;
+
+                      if (success) {
+                          speak(text);
+                      } else {
+                          state("Проверьте состояние", ORANGE, 0.3f);
+                          answer.setText(text);
+                      }
+                  });
+              }
+
+              private void cancel() {
+                  silence();
+
+                  if (!busy) {
+                      toast("Нет активного задания");
+                      return;
+                  }
+
+                  stopRequested = true;
+                  state("Запрашиваю отмену", ORANGE, 0.6f);
+
+                  String id = job;
+                  if (!id.isEmpty()) sendCancel(generation, id);
+              }
+
+              private synchronized void sendCancel(int current, String id) {
+                  if (cancelSent) return;
+
+                  cancelSent = true;
+
+                  pool.execute(() -> {
+                      try {
+                          String token = vault.read();
+
+                          if (token.isEmpty()) throw new Exception();
+
+                          Bridge.Reply r = Bridge.request(
+                              "POST", "/cancel?id=" + id,
+                              token, "", false
+                          );
+
+                          ui(() -> {
+                              if (current != generation) return;
+
+                              if (r.code == 200) {
+                                  state("Проверяю отмену", ORANGE, 0.4f);
+                              } else if (r.code == 409) {
+                                  state("Задание уже завершено", CYAN, 0.3f);
+                              } else {
+                                  cancelSent = false;
+                                  toast("Отмена не подтверждена");
+                              }
+                          });
+
+                      } catch (Exception e) {
+                          ui(() -> {
+                              if (current != generation) return;
+                              cancelSent = false;
+                              toast("Нет подтверждения отмены");
+                          });
+                      }
+                  });
+              }
+
+              private void toast(String text) {
+                  Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+              }
+
+              private void settings() {
+                  if (busy || listening) {
+                      toast("Сначала завершите текущую операцию");
+                      return;
+                  }
+
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(dp(20), dp(10), dp(20), dp(20));
+                  box.setBackgroundColor(BG);
+
+                  add(box, label("ASTERDROID", 18, CYAN), -1, 0);
+                  add(box, label("127.0.0.1:8766", 14, MUTED), -1, 2);
+
+                  EditText code = new EditText(this);
+                  code.setHint("Одноразовый код");
+                  code.setHintTextColor(MUTED);
+                  code.setTextColor(Color.WHITE);
+                  code.setGravity(Gravity.CENTER);
+                  code.setTextSize(22);
+                  code.setInputType(InputType.TYPE_CLASS_NUMBER |
+                      InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+                  code.setFilters(new InputFilter[]{
+                      new InputFilter.LengthFilter(6)
+                  });
+                  code.setSaveEnabled(false);
+                  code.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+                  add(box, code, -1, 10);
+
+                  Button connect = button("Подключить JARVIS", null);
+                  add(box, connect, -1, 10);
+
+                  add(box, label("НАСТРОЙКИ ГОЛОСА", 15, CYAN), -1, 20);
+                  add(box, label("Скорость речи", 14, MUTED), -1, 4);
+
+                  SeekBar speed = new SeekBar(this);
+                  speed.setMax(100);
+                  speed.setProgress(Math.round(
+                      (prefs.getFloat("rate", 1.0f) - 0.5f) * 100
+                  ));
+                  add(box, speed, -1, 6);
+
+                  add(box, label("Высота голоса", 14, MUTED), -1, 8);
+
+                  SeekBar pitch = new SeekBar(this);
+                  pitch.setMax(100);
+                  pitch.setProgress(Math.round(
+                      (prefs.getFloat("pitch", 0.85f) - 0.5f) * 100
+                  ));
+                  add(box, pitch, -1, 6);
+
+                  Button test = button("Сохранить и проверить голос", v -> {
+                      prefs.edit()
+                          .putFloat("rate", 0.5f + speed.getProgress() / 100f)
+                          .putFloat("pitch", 0.5f + pitch.getProgress() / 100f)
+                          .apply();
+
+                      applyVoice();
+                      speak("Здравствуйте, сэр. Я Джарвис. Все системы готовы.");
+                  });
+
+                  add(box, test, -1, 12);
+
+                  Button forget = button("Забыть подключение", v -> {
+                      new AlertDialog.Builder(this)
+                          .setTitle("Удалить данные подключения?")
+                          .setMessage("Токен будет удалён из JARVIS. Для отзыва на сервере потребуется Droid.")
+                          .setPositiveButton("Удалить", (d, w) -> {
+                              vault.clear();
+                              check();
+                          })
+                          .setNegativeButton("Назад", null)
+                          .show();
+                  });
+
+                  add(box, forget, -1, 10);
+
+                  add(box, label(
+                      "Текстовый режим • Инструменты ИИ отключены",
+                      12, MUTED
+                  ), -1, 12);
+
+                  ScrollView settingsScroll = new ScrollView(this);
+                  settingsScroll.addView(box);
+
+                  AlertDialog dialog = new AlertDialog.Builder(this)
+                      .setTitle("Настройки JARVIS")
+                      .setView(settingsScroll)
+                      .setNegativeButton("Закрыть", null)
+                      .create();
+
+                  connect.setOnClickListener(v -> {
+                      String value = code.getText().toString().trim();
+
+                      if (!value.matches("[0-9]{6}")) {
+                          toast("Введите 6 цифр");
+                          return;
+                      }
+
+                      code.setText("");
+                      dialog.dismiss();
+                      pair(value);
+                  });
+
+                  dialog.setOnDismissListener(d -> code.setText(""));
+
+                  if (dialog.getWindow() != null) {
+                      dialog.getWindow().addFlags(
+                          WindowManager.LayoutParams.FLAG_SECURE
+                      );
+                  }
+
+                  dialog.show();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (core != null) core.animateCore(true);
+              }
+
+              @Override
+              protected void onPause() {
+                  if (core != null) core.animateCore(false);
+
+                  if (listening && recognizer != null) {
+                      listening = false;
+                      recognizer.cancel();
+                      state("Ожидаю команды", CYAN, 0.2f);
+                  }
+
+                  super.onPause();
               }
 
               @Override
               protected void onDestroy() {
+                  destroyed = true;
+                  generation++;
+
+                  if (recognizer != null) recognizer.destroy();
+
                   if (tts != null) {
                       tts.stop();
                       tts.shutdown();
                   }
+
+                  pool.shutdownNow();
                   super.onDestroy();
               }
           }
@@ -354,6 +1598,6 @@ jobs:
       - name: Upload JARVIS APK
         uses: actions/upload-artifact@v4
         with:
-          name: JARVIS-v0.1
+          name: JARVIS-v0.2
           path: JARVIS.apk
           retention-days: 7
