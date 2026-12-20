@@ -1990,6 +1990,6 @@ jobs:
       - name: Upload JARVIS APK
         uses: actions/upload-artifact@v4
         with:
-          name: JARVIS-v0.2
+          name: JARVIS-v0.2.1
           path: JARVIS.apk
           retention-days: 7
