@@ -1590,6 +1590,398 @@ jobs:
           }
           EOF
 
+            - name: Update JARVIS to v0.2.1
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("app/src/main/java/com/jarvis/voice/MainActivity.java")
+          s = path.read_text()
+
+          def replace_once(old, new):
+              global s
+              if s.count(old) != 1:
+                  raise RuntimeError("Patch target not found: " + old[:80])
+              s = s.replace(old, new, 1)
+
+          replace_once(
+              "private boolean listening;",
+              """private boolean listening;
+              private boolean micPending;
+              private boolean micActive;
+              private int micSession;
+              private int micRetries;
+              private final Handler micHandler =
+                  new Handler(Looper.getMainLooper());"""
+          )
+
+          replace_once(
+              "PERSONAL ASSISTANT   /   V 0.2",
+              "PERSONAL ASSISTANT   /   V 0.2.1"
+          )
+
+          start = s.index("    private void listen() {")
+          end = s.index("    @Override\n    public void onRequestPermissionsResult", start)
+
+          replacement = """    private void releaseRecognizer() {
+                  SpeechRecognizer old = recognizer;
+                  recognizer = null;
+
+                  if (old != null) {
+                      try {
+                          old.cancel();
+                      } catch (Exception ignored) {}
+
+                      try {
+                          old.destroy();
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private void cancelMic() {
+                  micSession++;
+                  micPending = false;
+                  boolean wasListening = listening;
+                  listening = false;
+
+                  if (wasListening && recognizer != null) {
+                      try {
+                          recognizer.cancel();
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private void listen() {
+                  if (busy) {
+                      toast("Сначала завершите текущее задание");
+                      return;
+                  }
+
+                  if (listening || micPending) return;
+
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                      != PackageManager.PERMISSION_GRANTED) {
+
+                      requestPermissions(
+                          new String[]{Manifest.permission.RECORD_AUDIO}, 21
+                      );
+                      return;
+                  }
+
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      state("Распознавание недоступно", RED, 0.2f);
+                      answer.setText("Проверьте системную службу распознавания речи.");
+                      return;
+                  }
+
+                  speechId++;
+
+                  if (tts != null) {
+                      tts.stop();
+                  }
+
+                  micRetries = 0;
+                  input.setText("");
+                  scheduleMic(300);
+              }
+
+              private void scheduleMic(long delay) {
+                  final int session = ++micSession;
+                  micPending = true;
+
+                  state(
+                      micRetries == 0
+                          ? "Подготовка микрофона"
+                          : "Восстанавливаю распознавание",
+                      CYAN, 0.5f
+                  );
+
+                  micHandler.postDelayed(() -> {
+                      if (session != micSession || destroyed
+                          || !micActive || busy) {
+                          if (session == micSession) micPending = false;
+                          return;
+                      }
+
+                      micPending = false;
+                      startMic(session);
+                  }, delay);
+              }
+
+              private void microphoneError(int session, int error) {
+                  if (session != micSession || destroyed) return;
+
+                  listening = false;
+                  micPending = false;
+                  micSession++;
+
+                  if (error == 11 || error == 8 || error == 5) {
+                      releaseRecognizer();
+
+                      if (micRetries < 1 && micActive && !busy) {
+                          micRetries++;
+                          scheduleMic(1200);
+                          return;
+                      }
+                  }
+
+                  String message;
+
+                  switch (error) {
+                      case 1:
+                      case 2:
+                          message = "Нет связи со службой распознавания.";
+                          break;
+
+                      case 3:
+                          message = "Не удалось получить звук с микрофона.";
+                          break;
+
+                      case 4:
+                          message = "Ошибка системного сервиса распознавания.";
+                          break;
+
+                      case 5:
+                          message = "Не удалось запустить распознавание.";
+                          break;
+
+                      case 6:
+                          message = "Я не услышал команду, сэр.";
+                          break;
+
+                      case 7:
+                          message = "Не удалось разобрать речь.";
+                          break;
+
+                      case 8:
+                          message = "Служба распознавания занята.";
+                          break;
+
+                      case 9:
+                          message = "Нет разрешения на использование микрофона.";
+                          break;
+
+                      case 10:
+                          message = "Слишком много запросов. Немного подождите.";
+                          break;
+
+                      case 11:
+                          message = "Служба распознавания отключилась. Ошибка 11.";
+                          break;
+
+                      case 12:
+                      case 13:
+                          message = "Русский язык распознавания недоступен.";
+                          break;
+
+                      default:
+                          message = "Ошибка распознавания: " + error;
+                  }
+
+                  state("Повторите команду", ORANGE, 0.2f);
+                  answer.setText(message);
+              }
+
+              private void startMic(final int session) {
+                  if (session != micSession || listening || destroyed) return;
+
+                  try {
+                      if (recognizer == null) {
+                          recognizer =
+                              SpeechRecognizer.createSpeechRecognizer(this);
+                      }
+
+                      final SpeechRecognizer current = recognizer;
+
+                      current.setRecognitionListener(new RecognitionListener() {
+
+                          private boolean valid() {
+                              return session == micSession
+                                  && current == recognizer
+                                  && listening
+                                  && !destroyed;
+                          }
+
+                          @Override
+                          public void onReadyForSpeech(Bundle b) {
+                              if (!valid()) return;
+                              state("Слушаю, сэр", CYAN, 0.9f);
+                          }
+
+                          @Override
+                          public void onBeginningOfSpeech() {
+                              if (!valid()) return;
+                              state("Слушаю", CYAN, 1.1f);
+                          }
+
+                          @Override
+                          public void onRmsChanged(float rms) {
+                              if (!valid()) return;
+
+                              core.state(CYAN, Math.max(
+                                  0.25f, Math.min(1.5f, rms / 6f)
+                              ));
+                          }
+
+                          @Override
+                          public void onBufferReceived(byte[] buffer) {}
+
+                          @Override
+                          public void onEndOfSpeech() {
+                              if (!valid()) return;
+                              state("Распознаю речь", PURPLE, 0.75f);
+                          }
+
+                          @Override
+                          public void onError(int error) {
+                              if (!valid()) return;
+                              microphoneError(session, error);
+                          }
+
+                          @Override
+                          public void onResults(Bundle b) {
+                              if (!valid()) return;
+
+                              listening = false;
+                              micPending = false;
+                              micSession++;
+                              micRetries = 0;
+
+                              ArrayList<String> results =
+                                  b.getStringArrayList(
+                                      SpeechRecognizer.RESULTS_RECOGNITION
+                                  );
+
+                              if (results == null || results.isEmpty()) {
+                                  state("Повторите команду", ORANGE, 0.2f);
+                                  answer.setText("Не расслышал вас, сэр.");
+                                  return;
+                              }
+
+                              input.setText(results.get(0));
+                              process();
+                          }
+
+                          @Override
+                          public void onPartialResults(Bundle b) {
+                              if (!valid()) return;
+
+                              ArrayList<String> results =
+                                  b.getStringArrayList(
+                                      SpeechRecognizer.RESULTS_RECOGNITION
+                                  );
+
+                              if (results != null && !results.isEmpty()) {
+                                  input.setText(results.get(0));
+                              }
+                          }
+
+                          @Override
+                          public void onEvent(int eventType, Bundle params) {}
+                      });
+
+                      Intent intent = new Intent(
+                          RecognizerIntent.ACTION_RECOGNIZE_SPEECH
+                      );
+
+                      intent.putExtra(
+                          RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                      );
+
+                      intent.putExtra(
+                          RecognizerIntent.EXTRA_LANGUAGE, "ru-RU"
+                      );
+
+                      intent.putExtra(
+                          RecognizerIntent.EXTRA_PARTIAL_RESULTS, true
+                      );
+
+                      intent.putExtra(
+                          RecognizerIntent.EXTRA_MAX_RESULTS, 3
+                      );
+
+                      listening = true;
+                      state("Подключаю микрофон", CYAN, 0.6f);
+
+                      current.startListening(intent);
+
+                      micHandler.postDelayed(() -> {
+                          if (session == micSession && listening
+                              && current == recognizer && !destroyed) {
+
+                              cancelMic();
+                              releaseRecognizer();
+
+                              state("Ожидаю команды", ORANGE, 0.2f);
+                              answer.setText(
+                                  "Время ожидания распознавания истекло."
+                              );
+                          }
+                      }, 30000);
+
+                  } catch (Exception e) {
+                      microphoneError(session, 5);
+                  }
+              }
+
+          """
+
+          s = s[:start] + replacement + s[end:]
+
+          replace_once(
+              """        if (recognizer != null && listening) {
+                      listening = false;
+                      recognizer.cancel();
+                  }""",
+              """        cancelMic();"""
+          )
+
+          replace_once(
+              """        super.onResume();
+                  if (core != null) core.animateCore(true);""",
+              """        super.onResume();
+                  micActive = true;
+                  if (core != null) core.animateCore(true);"""
+          )
+
+          replace_once(
+              """        if (listening && recognizer != null) {
+                      listening = false;
+                      recognizer.cancel();
+                      state("Ожидаю команды", CYAN, 0.2f);
+                  }""",
+              """        micActive = false;
+
+                  if (listening || micPending) {
+                      cancelMic();
+                      state("Ожидаю команды", CYAN, 0.2f);
+                  }"""
+          )
+
+          replace_once(
+              "if (recognizer != null) recognizer.destroy();",
+              """micHandler.removeCallbacksAndMessages(null);
+                  cancelMic();
+                  releaseRecognizer();"""
+          )
+
+          s = s.replace(
+              "if (busy || listening)",
+              "if (busy || listening || micPending)"
+          )
+
+          path.write_text(s)
+
+          gradle = Path("app/build.gradle")
+          config = gradle.read_text()
+          config = config.replace("versionCode 2", "versionCode 3")
+          config = config.replace("versionName '0.2'", "versionName '0.2.1'")
+          gradle.write_text(config)
+
+          print("JARVIS v0.2.1 microphone update applied successfully")
+          PY
+
       - name: Build APK
         run: |
           gradle :app:assembleDebug --no-daemon
