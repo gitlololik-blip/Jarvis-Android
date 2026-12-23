@@ -715,6 +715,9 @@ public class WakeService extends Service {
                     }
                 }
                 break;
+            case UNLOCK_SCREEN:
+                handleUnlockBg();
+                break;
             case ASK_AI:
                 askAiBg(raw);
                 break;
@@ -758,6 +761,52 @@ public class WakeService extends Service {
         Intent i = new Intent(ACTION_CHAT_UPDATED);
         i.setPackage(getPackageName());
         sendBroadcast(i);
+    }
+
+    private void handleUnlockBg() {
+        if (!isLocked()) {
+            speakBg("Экран уже разблокирован, сэр.");
+            return;
+        }
+        if (!prefs.getBoolean("pin_unlock_enabled", false)) {
+            speakBg("Включите разблокировку по PIN в настройках Aster.");
+            return;
+        }
+        if (!AsterAccessibilityService.isEnabled()) {
+            speakBg("Сначала включите спец. возможности для Aster.");
+            return;
+        }
+        if (!vault.hasSecret("unlock_pin")) {
+            speakBg("Сначала сохраните PIN в настройках Aster.");
+            return;
+        }
+        setPanel("Разблокирую…", "");
+        pool.execute(() -> {
+            char[] pinChars = null;
+            try {
+                String saved = vault.readSecret("unlock_pin");
+                if (saved == null || saved.isEmpty()) {
+                    mainHandler.post(() -> speakBg("PIN не найден в хранилище."));
+                    return;
+                }
+                pinChars = saved.toCharArray();
+                String res = AsterAccessibilityService.tryUnlockWithPin(this, pinChars);
+                mainHandler.post(() -> {
+                    if ("unlocked".equals(res)) {
+                        nextMicDelay = 700;
+                        speakBg("Экран разблокирован, сэр.");
+                    } else if ("pad_not_found".equals(res)) {
+                        speakBg("Не удалось найти цифровую клавиатуру на экране блокировки.");
+                    } else {
+                        speakBg("Не удалось разблокировать автоматически. Проверьте PIN или ограничения системы.");
+                    }
+                });
+            } catch (Exception e) {
+                mainHandler.post(() -> speakBg("Ошибка при чтении PIN из хранилища."));
+            } finally {
+                if (pinChars != null) java.util.Arrays.fill(pinChars, '\0');
+            }
+        });
     }
 
     private void askAiBg(String prompt) {

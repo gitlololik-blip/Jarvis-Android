@@ -42,6 +42,7 @@ public class CommandRouter {
         ACC_TAP,
         ACC_TYPE,
         ACC_READ_AND_ASK,
+        UNLOCK_SCREEN,
         ASK_AI
     }
 
@@ -280,6 +281,11 @@ public class CommandRouter {
         Matcher wm = WEB_SEARCH.matcher(text);
         if (wm.matches()) {
             return new Action(Type.WEB_SEARCH, cleanQuery(wm.group(1)), false);
+        }
+
+        // Experimental local-only PIN unlock (requires user opt-in + saved PIN + Accessibility)
+        if (text.matches("разблокируй экран|разблокируй телефон|разблокируй|открой экран|сними блокировку|разблокировка")) {
+            return new Action(Type.UNLOCK_SCREEN, "", true);
         }
 
         // Accessibility screen-control commands (requires AsterAccessibilityService enabled)

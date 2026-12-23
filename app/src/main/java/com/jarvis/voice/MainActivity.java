@@ -205,7 +205,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTER  v0.7.0");
+        title.setText("ASTER  v0.7.1");
         title.setTextSize(18);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
@@ -913,6 +913,9 @@ public class MainActivity extends Activity {
                     else askAI("Вот текст с экрана телефона:\n" + screen + "\n\nПросьба пользователя: " + act.arg);
                 }
                 break;
+            case UNLOCK_SCREEN:
+                addBotMessageAndSpeak("Экран уже разблокирован, сэр.");
+                break;
             case ASK_AI:
                 askAI(raw);
                 break;
@@ -1270,6 +1273,64 @@ public class MainActivity extends Activity {
         ), -1, 2);
         add(box, button("Открыть спец. возможности", v -> AsterAccessibilityService.openSettings(this)), -1, 6);
         add(box, label("Нужно для команд: «назад», «домой», «листай вниз/вверх», «нажми …», «впиши …», «что на экране»", 11, MUTED), -1, 2);
+
+        add(box, label("РАЗБЛОКИРОВКА ЭКРАНА (PIN, эксперимент)", 15, CYAN), -1, 16);
+        boolean pinSaved = vault.hasSecret("unlock_pin");
+        boolean pinEnabled = prefs.getBoolean("pin_unlock_enabled", false);
+        TextView pinStatus = label(
+            (pinSaved ? "PIN сохранён в Keystore" : "PIN не сохранён")
+                + " • " + (pinEnabled ? "ВКЛ" : "ВЫКЛ"),
+            12, pinEnabled && pinSaved ? GREEN : ORANGE
+        );
+        add(box, pinStatus, -1, 2);
+        add(box, label("Хранится только на телефоне (не уходит в ИИ и логи). Ослабляет защиту экрана — рекомендуется включить «Только мой голос». На Android 16 система может блокировать нажатия на экране блокировки.", 11, MUTED), -1, 2);
+
+        EditText pinInput = new EditText(this);
+        pinInput.setHint("PIN (только цифры)");
+        pinInput.setHintTextColor(MUTED);
+        pinInput.setTextColor(Color.WHITE);
+        pinInput.setGravity(Gravity.CENTER);
+        pinInput.setTextSize(18);
+        pinInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        pinInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(12)});
+        pinInput.setSaveEnabled(false);
+        pinInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        pinInput.setBackground(shape(SURFACE, BORDER, 12));
+        pinInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        add(box, pinInput, -1, 6);
+
+        Button pinToggleBtn = button(pinEnabled ? "Разблокировка голосом: ВКЛ" : "Разблокировка голосом: ВЫКЛ", null);
+        pinToggleBtn.setOnClickListener(v -> {
+            if (!vault.hasSecret("unlock_pin")) { toast("Сначала сохраните PIN"); return; }
+            boolean next = !prefs.getBoolean("pin_unlock_enabled", false);
+            prefs.edit().putBoolean("pin_unlock_enabled", next).apply();
+            pinToggleBtn.setText(next ? "Разблокировка голосом: ВКЛ" : "Разблокировка голосом: ВЫКЛ");
+            pinStatus.setText("PIN сохранён в Keystore • " + (next ? "ВКЛ" : "ВЫКЛ"));
+            pinStatus.setTextColor(next ? GREEN : ORANGE);
+        });
+        add(box, button("Сохранить PIN локально", v -> {
+            String p = pinInput.getText().toString().trim();
+            if (!p.matches("[0-9]{4,12}")) { toast("Введите от 4 до 12 цифр"); return; }
+            try {
+                vault.saveSecret("unlock_pin", p);
+                pinInput.setText("");
+                boolean on = prefs.getBoolean("pin_unlock_enabled", false);
+                pinStatus.setText("PIN сохранён в Keystore • " + (on ? "ВКЛ" : "ВЫКЛ"));
+                toast("PIN зашифрован и сохранён локально");
+            } catch (Exception e) {
+                toast("Не удалось сохранить PIN");
+            }
+        }), -1, 6);
+        add(box, pinToggleBtn, -1, 6);
+        add(box, button("Удалить PIN", v -> {
+            vault.clearSecret("unlock_pin");
+            prefs.edit().putBoolean("pin_unlock_enabled", false).apply();
+            pinInput.setText("");
+            pinToggleBtn.setText("Разблокировка голосом: ВЫКЛ");
+            pinStatus.setText("PIN не сохранён • ВЫКЛ");
+            pinStatus.setTextColor(ORANGE);
+            toast("PIN удалён");
+        }), -1, 6);
 
         add(box, label("РАСПОЗНАВАНИЕ РЕЧИ", 15, CYAN), -1, 16);
         TextView wStatus = label(WhisperEngine.statusText(this), 12, MUTED);

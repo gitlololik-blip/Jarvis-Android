@@ -259,4 +259,170 @@ public class AsterAccessibilityService extends AccessibilityService {
             }
         }
     }
+
+    /**
+     * Experimental one-shot PIN unlock using AccessibilityService on com.android.systemui.
+     * Never reads password fields, never logs the PIN, never retries on failure.
+     * Returns status: "unlocked", "no_service", "pad_not_found", or "still_locked".
+     */
+    public static String tryUnlockWithPin(Context ctx, char[] pin) {
+        AsterAccessibilityService s = instance;
+        if (s == null) return "no_service";
+        if (pin == null || pin.length == 0) return "no_pin";
+
+        android.app.KeyguardManager km =
+            (android.app.KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+        if (km != null && !km.isDeviceLocked()) return "unlocked";
+
+        // 1. Wake screen briefly
+        android.os.PowerManager.WakeLock wl = null;
+        try {
+            android.os.PowerManager pm =
+                (android.os.PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                @SuppressWarnings("deprecation")
+                int flags = android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                    | android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP
+                    | android.os.PowerManager.ON_AFTER_RELEASE;
+                wl = pm.newWakeLock(flags, "aster:unlock");
+                wl.acquire(6000L);
+            }
+            sleepMs(350);
+
+            // 2. If digit pad isn't visible yet, swipe up once to reveal PIN screen
+            if (!isDigitPadVisible(s)) {
+                scroll(true);
+                sleepMs(600);
+            }
+            if (!isDigitPadVisible(s)) {
+                return "pad_not_found";
+            }
+
+            // 3. Tap each digit button once inside com.android.systemui
+            for (char ch : pin) {
+                if (ch < '0' || ch > '9') return "pad_not_found";
+                boolean tapped = tapSystemUiKey(s, String.valueOf(ch), null);
+                if (!tapped) return "pad_not_found";
+                sleepMs(120);
+            }
+            sleepMs(250);
+
+            // 4. If still locked, try tapping Enter / OK button once
+            if (km != null && km.isDeviceLocked()) {
+                String[] enterIds = new String[]{
+                    "com.android.systemui:id/key_enter",
+                    "com.android.systemui:id/ok",
+                    "com.android.systemui:id/enter"
+                };
+                String[] enterLabels = new String[]{"enter", "ok", "ок", "готово", "ввод", "подтвердить", "done"};
+                boolean hitEnter = false;
+                for (String lbl : enterLabels) {
+                    if (tapSystemUiKey(s, lbl, enterIds)) {
+                        hitEnter = true;
+                        break;
+                    }
+                }
+                if (hitEnter) sleepMs(450);
+            }
+
+            if (km != null && !km.isDeviceLocked()) {
+                return "unlocked";
+            }
+            return "still_locked";
+        } catch (Exception e) {
+            return "still_locked";
+        } finally {
+            if (wl != null && wl.isHeld()) {
+                try { wl.release(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static boolean isDigitPadVisible(AsterAccessibilityService s) {
+        AccessibilityNodeInfo root = s.getRootInActiveWindow();
+        if (root == null) return false;
+        try {
+            return findSystemUiNode(root, "1", null) != null
+                && findSystemUiNode(root, "5", null) != null;
+        } finally {
+            root.recycle();
+        }
+    }
+
+    private static boolean tapSystemUiKey(AsterAccessibilityService s, String label, String[] viewIds) {
+        AccessibilityNodeInfo root = s.getRootInActiveWindow();
+        if (root == null) return false;
+        try {
+            AccessibilityNodeInfo node = findSystemUiNode(root, label, viewIds);
+            if (node == null) return false;
+            try {
+                if (node.isClickable() && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true;
+                }
+                AccessibilityNodeInfo p = node.getParent();
+                if (p != null) {
+                    try {
+                        if (p.isClickable() && p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            return true;
+                        }
+                    } finally {
+                        p.recycle();
+                    }
+                }
+                Rect r = new Rect();
+                node.getBoundsInScreen(r);
+                if (!r.isEmpty()) {
+                    Path path = new Path();
+                    path.moveTo(r.exactCenterX(), r.exactCenterY());
+                    GestureDescription g = new GestureDescription.Builder()
+                        .addStroke(new GestureDescription.StrokeDescription(path, 0, 50))
+                        .build();
+                    return s.dispatchGesture(g, null, null);
+                }
+                return false;
+            } finally {
+                node.recycle();
+            }
+        } finally {
+            root.recycle();
+        }
+    }
+
+    private static AccessibilityNodeInfo findSystemUiNode(AccessibilityNodeInfo node, String label, String[] viewIds) {
+        if (node == null || node.isPassword()) return null;
+        CharSequence pkg = node.getPackageName();
+        if (pkg != null && !"com.android.systemui".equals(pkg.toString())) return null;
+
+        if (viewIds != null) {
+            String rid = node.getViewIdResourceName();
+            if (rid != null) {
+                for (String want : viewIds) {
+                    if (want.equals(rid)) return AccessibilityNodeInfo.obtain(node);
+                }
+            }
+        }
+        String want = label.toLowerCase(CommandRouter.RU);
+        CharSequence t = node.getText();
+        CharSequence d = node.getContentDescription();
+        if ((t != null && t.toString().trim().toLowerCase(CommandRouter.RU).equals(want))
+            || (d != null && d.toString().trim().toLowerCase(CommandRouter.RU).equals(want))) {
+            return AccessibilityNodeInfo.obtain(node);
+        }
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            try {
+                AccessibilityNodeInfo res = findSystemUiNode(child, label, viewIds);
+                if (res != null) return res;
+            } finally {
+                child.recycle();
+            }
+        }
+        return null;
+    }
+
+    private static void sleepMs(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
+    }
 }
