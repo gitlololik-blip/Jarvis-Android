@@ -205,7 +205,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTER  v0.5.0");
+        title.setText("ASTER  v0.6.0");
         title.setTextSize(18);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
@@ -877,6 +877,17 @@ public class MainActivity extends Activity {
     }
 
     private void check() {
+        String provider = DirectAiClient.getProvider(this);
+        if (!DirectAiClient.PROV_ASTERDROID.equals(provider)) {
+            boolean hasKey = vault.hasSecret(DirectAiClient.secretKeyName(provider));
+            String model = DirectAiClient.getModel(this, provider);
+            if (hasKey) {
+                link(DirectAiClient.providerTitle(provider) + " • " + model, GREEN);
+            } else {
+                link(DirectAiClient.providerTitle(provider) + " • Нужен API-ключ", ORANGE);
+            }
+            return;
+        }
         link("Проверяю подключение", ORANGE);
         pool.execute(() -> {
             try {
@@ -929,6 +940,28 @@ public class MainActivity extends Activity {
         if (raw.getBytes(StandardCharsets.UTF_8).length > 16384) { toast("Слишком длинный запрос"); return; }
         KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
         if (km != null && km.isDeviceLocked()) { toast("Разблокируйте телефон"); return; }
+
+        String provider = DirectAiClient.getProvider(this);
+        if (!DirectAiClient.PROV_ASTERDROID.equals(provider)) {
+            boolean keepDialog = dialogMode;
+            silence();
+            dialogMode = keepDialog;
+            busy = true;
+            stopRequested = false;
+            cancelSent = false;
+            job = "";
+            final int current = ++generation;
+            state("Думаю (" + DirectAiClient.providerTitle(provider) + ")…", PURPLE, 1f);
+            pool.execute(() -> {
+                try {
+                    String reply = DirectAiClient.ask(this, vault, raw);
+                    finish(current, reply, true);
+                } catch (Exception e) {
+                    finish(current, e.getMessage() == null ? "Ошибка запроса к ИИ." : e.getMessage(), false);
+                }
+            });
+            return;
+        }
 
         String payload = ChatMemory.buildPrompt(raw);
         if (payload.getBytes(StandardCharsets.UTF_8).length > 15500) payload = raw;
@@ -1068,7 +1101,105 @@ public class MainActivity extends Activity {
         box.setPadding(dp(18), dp(10), dp(18), dp(18));
         box.setBackgroundColor(BG);
 
-        add(box, label("ASTERDROID (127.0.0.1:8766)", 15, CYAN), -1, 0);
+        // Direct AI Provider & encrypted API key settings
+        add(box, label("МОЗГ ИИ (ПРЯМОЙ API / ASTERDROID)", 15, CYAN), -1, 0);
+        String[] providers = new String[]{
+            DirectAiClient.PROV_ASTERDROID,
+            DirectAiClient.PROV_GEMINI,
+            DirectAiClient.PROV_GROQ,
+            DirectAiClient.PROV_OPENROUTER
+        };
+        String curProv = DirectAiClient.getProvider(this);
+        TextView aiStatus = label(
+            DirectAiClient.PROV_ASTERDROID.equals(curProv)
+                ? "Активен: AsterDroid (локальный сервер)"
+                : (vault.hasSecret(DirectAiClient.secretKeyName(curProv))
+                    ? "Ключ сохранён в Keystore • модель: " + DirectAiClient.getModel(this, curProv)
+                    : "Ключ не задан для " + DirectAiClient.providerTitle(curProv)),
+            12, MUTED
+        );
+        add(box, aiStatus, -1, 2);
+
+        EditText apiKeyInput = new EditText(this);
+        apiKeyInput.setHint("Вставьте API-ключ (хранится зашифрованно)");
+        apiKeyInput.setHintTextColor(MUTED);
+        apiKeyInput.setTextColor(Color.WHITE);
+        apiKeyInput.setTextSize(13);
+        apiKeyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        apiKeyInput.setSaveEnabled(false);
+        apiKeyInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        apiKeyInput.setBackground(shape(SURFACE, BORDER, 12));
+        apiKeyInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+        EditText modelInput = new EditText(this);
+        modelInput.setHint("Имя модели");
+        modelInput.setHintTextColor(MUTED);
+        modelInput.setTextColor(Color.WHITE);
+        modelInput.setTextSize(13);
+        modelInput.setText(DirectAiClient.getModel(this, curProv));
+        modelInput.setBackground(shape(SURFACE, BORDER, 12));
+        modelInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+        Button provBtn = button("Провайдер: " + DirectAiClient.providerTitle(curProv), null);
+        provBtn.setOnClickListener(v -> {
+            String active = DirectAiClient.getProvider(this);
+            int idx = 0;
+            for (int i = 0; i < providers.length; i++) if (providers[i].equals(active)) { idx = i; break; }
+            String next = providers[(idx + 1) % providers.length];
+            DirectAiClient.setProvider(this, next);
+            provBtn.setText("Провайдер: " + DirectAiClient.providerTitle(next));
+            modelInput.setText(DirectAiClient.getModel(this, next));
+            apiKeyInput.setText("");
+            aiStatus.setText(
+                DirectAiClient.PROV_ASTERDROID.equals(next)
+                    ? "Активен: AsterDroid (локальный сервер)"
+                    : (vault.hasSecret(DirectAiClient.secretKeyName(next))
+                        ? "Ключ сохранён в Keystore • модель: " + DirectAiClient.getModel(this, next)
+                        : "Ключ не задан для " + DirectAiClient.providerTitle(next))
+            );
+            check();
+        });
+        add(box, provBtn, -1, 6);
+        add(box, apiKeyInput, -1, 6);
+        add(box, modelInput, -1, 6);
+        add(box, button("Сохранить ключ и модель", v -> {
+            String active = DirectAiClient.getProvider(this);
+            if (DirectAiClient.PROV_ASTERDROID.equals(active)) {
+                toast("Сначала выберите Gemini, Groq или OpenRouter");
+                return;
+            }
+            String mName = modelInput.getText().toString().trim();
+            DirectAiClient.setModel(this, active, mName);
+            String keyVal = apiKeyInput.getText().toString().trim();
+            if (!keyVal.isEmpty()) {
+                try {
+                    vault.saveSecret(DirectAiClient.secretKeyName(active), keyVal);
+                    apiKeyInput.setText("");
+                    toast("Ключ зашифрован и сохранён");
+                } catch (Exception e) {
+                    toast("Не удалось сохранить ключ");
+                }
+            } else {
+                toast("Модель сохранена");
+            }
+            aiStatus.setText(
+                vault.hasSecret(DirectAiClient.secretKeyName(active))
+                    ? "Ключ сохранён в Keystore • модель: " + DirectAiClient.getModel(this, active)
+                    : "Ключ не задан для " + DirectAiClient.providerTitle(active)
+            );
+            check();
+        }), -1, 6);
+        add(box, button("Удалить API-ключ провайдера", v -> {
+            String active = DirectAiClient.getProvider(this);
+            if (DirectAiClient.PROV_ASTERDROID.equals(active)) return;
+            vault.clearSecret(DirectAiClient.secretKeyName(active));
+            apiKeyInput.setText("");
+            aiStatus.setText("Ключ не задан для " + DirectAiClient.providerTitle(active));
+            check();
+            toast("Ключ удалён");
+        }), -1, 6);
+
+        add(box, label("ASTERDROID (127.0.0.1:8766)", 15, CYAN), -1, 16);
         EditText code = new EditText(this);
         code.setHint("Одноразовый код (6 цифр)");
         code.setHintTextColor(MUTED);
