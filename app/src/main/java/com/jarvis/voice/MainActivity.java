@@ -206,7 +206,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTER  v0.9.0");
+        title.setText("ASTER  v0.9.1");
         title.setTextSize(18);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
@@ -571,6 +571,31 @@ public class MainActivity extends Activity {
     }
 
     private void speak(String text) {
+        final int curSpeech = ++speechId;
+        if (text != null && text.trim().length() >= 12 && GeminiTtsPlayer.shouldUse(this, vault)) {
+            state("Готовлю голос Gemini…", CYAN, 0.45f);
+            GeminiTtsPlayer.speakAsync(this, vault, text, new GeminiTtsPlayer.Callback() {
+                @Override public void onStarted() {
+                    ui(() -> {
+                        if (curSpeech == speechId) state("Говорю (Gemini)", CYAN, 0.9f);
+                    });
+                }
+                @Override public void onDone() {
+                    finishSpeech("speech" + curSpeech);
+                }
+                @Override public void onFallback(String reason) {
+                    ui(() -> {
+                        if (curSpeech == speechId) speakSystem(curSpeech, text);
+                    });
+                }
+            });
+            return;
+        }
+        speakSystem(curSpeech, text);
+    }
+
+    private void speakSystem(int curSpeech, String text) {
+        if (curSpeech != speechId) return;
         if (!voiceReady || tts == null) {
             state("Ответ готов", GREEN, 0.3f);
             if (dialogMode && micActive && !micPending && !busy && !destroyed) scheduleMic(350);
@@ -580,8 +605,7 @@ public class MainActivity extends Activity {
         int limit = Math.min(3500, TextToSpeech.getMaxSpeechInputLength());
         String spoken = text.length() > limit ? text.substring(0, limit) : text;
         state("Говорю", CYAN, 0.85f);
-        speechId++;
-        int result = tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "speech" + speechId);
+        int result = tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "speech" + curSpeech);
         if (result == TextToSpeech.ERROR) {
             state("Не удалось озвучить ответ", ORANGE, 0.2f);
             resumeWakeLater();
@@ -592,6 +616,7 @@ public class MainActivity extends Activity {
         dialogMode = false;
         dialogSilentRetries = 0;
         speechId++;
+        GeminiTtsPlayer.stop();
         if (tts != null) tts.stop();
         cancelMic();
         if (!busy) {
@@ -1431,7 +1456,25 @@ public class MainActivity extends Activity {
         add(box, simBar, -1, 4);
 
         add(box, label("ГОЛОС ОТВЕТА (TTS)", 15, CYAN), -1, 16);
-        add(box, label("Скорость речи", 13, MUTED), -1, 4);
+        Button gemTtsToggle = button(
+            GeminiTtsPlayer.isEnabled(this) ? "Живой голос Gemini: ВКЛ" : "Живой голос Gemini: ВЫКЛ",
+            null
+        );
+        gemTtsToggle.setOnClickListener(v -> {
+            boolean next = !GeminiTtsPlayer.isEnabled(this);
+            GeminiTtsPlayer.setEnabled(this, next);
+            gemTtsToggle.setText(next ? "Живой голос Gemini: ВКЛ" : "Живой голос Gemini: ВЫКЛ");
+            if (!next) GeminiTtsPlayer.stop();
+        });
+        add(box, gemTtsToggle, -1, 6);
+        Button gemVoiceBtn = button("Голос Gemini: " + GeminiTtsPlayer.getVoice(this), null);
+        gemVoiceBtn.setOnClickListener(v -> {
+            String nextVoice = GeminiTtsPlayer.cycleVoice(this);
+            gemVoiceBtn.setText("Голос Gemini: " + nextVoice);
+        });
+        add(box, gemVoiceBtn, -1, 6);
+        add(box, label("Использует ваш ключ Gemini. При ошибке сети или лимита автоматически переключается на системный голос.", 11, MUTED), -1, 2);
+        add(box, label("Скорость речи (системный TTS)", 13, MUTED), -1, 4);
         SeekBar speed = new SeekBar(this);
         speed.setMax(100);
         speed.setProgress(Math.round((prefs.getFloat("rate", 1.0f) - 0.5f) * 100));
@@ -1525,6 +1568,7 @@ public class MainActivity extends Activity {
         micHandler.removeCallbacksAndMessages(null);
         cancelMic();
         releaseRecognizer();
+        GeminiTtsPlayer.stop();
         if (tts != null) { tts.stop(); tts.shutdown(); }
         pool.shutdownNow();
         super.onDestroy();

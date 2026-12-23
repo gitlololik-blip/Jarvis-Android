@@ -369,6 +369,7 @@ public class WakeService extends Service {
         srListening = false;
         releaseDialogLock();
         mainHandler.post(() -> {
+            GeminiTtsPlayer.stop();
             if (tts != null) { try { tts.stop(); } catch (Exception ignored) {} }
             if (was && sr != null) { try { sr.cancel(); } catch (Exception ignored) {} }
             hidePanel();
@@ -387,6 +388,25 @@ public class WakeService extends Service {
 
     private void speakBg(String text) {
         if (!isLocked()) setPanel("Говорю", text);
+        final int curSpeech = ++speechId;
+        if (text != null && text.trim().length() >= 18 && GeminiTtsPlayer.shouldUse(this, vault)) {
+            GeminiTtsPlayer.speakAsync(this, vault, text, new GeminiTtsPlayer.Callback() {
+                @Override public void onStarted() {}
+                @Override public void onDone() {
+                    if (curSpeech == speechId) onTtsDone("bg" + curSpeech);
+                }
+                @Override public void onFallback(String reason) {
+                    if (curSpeech != speechId) return;
+                    mainHandler.post(() -> speakBgSystem(curSpeech, text));
+                }
+            });
+            return;
+        }
+        speakBgSystem(curSpeech, text);
+    }
+
+    private void speakBgSystem(int curSpeech, String text) {
+        if (curSpeech != speechId) return;
         if (!ttsReady || tts == null) {
             if (dialogMode && !MainActivity.inForeground && !aiBusy) scheduleBgMic(350);
             else endOverlayDialogInternal(true);
@@ -394,8 +414,7 @@ public class WakeService extends Service {
         }
         int limit = Math.min(3500, TextToSpeech.getMaxSpeechInputLength());
         String spoken = text.length() > limit ? text.substring(0, limit) : text;
-        speechId++;
-        if (tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "bg" + speechId) == TextToSpeech.ERROR) {
+        if (tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "bg" + curSpeech) == TextToSpeech.ERROR) {
             if (dialogMode && !MainActivity.inForeground && !aiBusy) scheduleBgMic(350);
             else endOverlayDialogInternal(true);
         }
