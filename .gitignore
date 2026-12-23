@@ -33,3 +33,10 @@ google-services.json
 
 # Android Profiling
 *.hprof
+
+# Downloaded models & native build artifacts
+app/src/main/assets/model-ru/
+app/src/main/assets/model-spk/
+app/src/main/jniLibs/
+whisper_src/
+whisper_build/

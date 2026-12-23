@@ -1,0 +1,1255 @@
+package com.jarvis.voice;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.KeyguardManager;
+import android.content.*;
+import android.content.pm.*;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.media.*;
+import android.net.Uri;
+import android.os.*;
+import android.provider.Settings;
+import android.speech.*;
+import android.speech.tts.*;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.view.*;
+import android.widget.*;
+import org.json.JSONObject;
+import org.vosk.Model;
+import org.vosk.Recognizer;
+import org.vosk.SpeakerModel;
+
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public class MainActivity extends Activity {
+    public static volatile boolean inForeground = false;
+
+    private static final int BG = Color.rgb(7, 11, 18);
+    private static final int SURFACE = Color.rgb(14, 22, 34);
+    private static final int USER_BUBBLE = Color.rgb(16, 56, 74);
+    private static final int BORDER = Color.rgb(26, 62, 82);
+    private static final int CYAN = Color.rgb(73, 222, 255);
+    private static final int GREEN = Color.rgb(65, 235, 164);
+    private static final int ORANGE = Color.rgb(255, 172, 62);
+    private static final int RED = Color.rgb(255, 85, 110);
+    private static final int PURPLE = Color.rgb(164, 100, 255);
+    private static final int MUTED = Color.rgb(122, 148, 168);
+    private static final int TEXT = Color.rgb(228, 244, 252);
+
+    private TextView status, connection, bgStatus;
+    private Button bgToggle, orbToggle, micBtn, stopBtn;
+    private EditText input;
+    private CoreView core;
+    private ScrollView chatScroll;
+    private LinearLayout chatContainer;
+
+    private TextToSpeech tts;
+    private SpeechRecognizer recognizer;
+    private Vault vault;
+    private SharedPreferences prefs;
+
+    private boolean voiceReady;
+    private boolean listening;
+    private boolean micPending;
+    private boolean micActive;
+    private boolean dialogMode;
+    private boolean wakePending;
+    private int dialogSilentRetries;
+    private int micSession;
+    private int micRetries;
+    private final Handler micHandler = new Handler(Looper.getMainLooper());
+    private boolean busy;
+    private boolean destroyed;
+
+    private volatile String job = "";
+    private volatile boolean stopRequested;
+    private volatile boolean cancelSent;
+    private volatile int generation;
+    private volatile AtomicBoolean whisperCancel = new AtomicBoolean(false);
+    private int speechId;
+
+    private final ExecutorService pool = Executors.newFixedThreadPool(4);
+
+    private final BroadcastReceiver wakeUiReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (inForeground) triggerWakeGreeting();
+        }
+    };
+    private final BroadcastReceiver wakeStatusReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            refreshBgUi();
+        }
+    };
+    private final BroadcastReceiver chatUpdatedReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            renderChat();
+        }
+    };
+
+    private int dp(int n) {
+        return Math.round(n * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable shape(int color, int border, int radius) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radius));
+        g.setStroke(dp(1), border);
+        return g;
+    }
+
+    private TextView label(String s, int size, int color) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(4), dp(3), dp(4), dp(3));
+        return t;
+    }
+
+    private Button button(String text, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setTextColor(CYAN);
+        b.setBackground(shape(SURFACE, BORDER, 14));
+        b.setOnClickListener(listener);
+        b.setMinHeight(dp(42));
+        b.setMinimumHeight(dp(42));
+        b.setPadding(dp(10), dp(4), dp(10), dp(4));
+        return b;
+    }
+
+    private void add(LinearLayout p, View v, int height, int margin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, height < 0 ? -2 : dp(height));
+        lp.setMargins(0, dp(margin), 0, 0);
+        p.addView(v, lp);
+    }
+
+    private LinearLayout row() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        return l;
+    }
+
+    private void cell(LinearLayout l, View v) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+        lp.setMargins(dp(3), 0, dp(3), 0);
+        l.addView(v, lp);
+    }
+
+    private void ui(Runnable r) {
+        runOnUiThread(() -> {
+            if (!destroyed && !isFinishing()) r.run();
+        });
+    }
+
+    private void state(String text, int c, float energy) {
+        status.setText(text);
+        status.setTextColor(c);
+        core.state(c, energy);
+    }
+
+    private void link(String text, int c) {
+        connection.setText("●  " + text);
+        connection.setTextColor(c);
+    }
+
+    private void refreshBgUi() {
+        if (bgToggle == null || bgStatus == null) return;
+        boolean on = WakeService.running;
+        bgToggle.setText(on ? "◎ Фон: Астер" : "◎ Фон: выкл");
+        bgToggle.setTextColor(on ? GREEN : CYAN);
+        bgToggle.setBackground(shape(on ? Color.rgb(12, 38, 34) : SURFACE, on ? GREEN : BORDER, 14));
+        bgStatus.setText(WakeService.statusText);
+        bgStatus.setTextColor(on ? GREEN : MUTED);
+        if (orbToggle != null && prefs != null) {
+            boolean showOrb = prefs.getBoolean("show_orb", false);
+            orbToggle.setText(showOrb ? "Кружок: вкл" : "Кружок: выкл");
+            orbToggle.setTextColor(showOrb ? GREEN : MUTED);
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        vault = new Vault(this);
+        prefs = getSharedPreferences("settings", MODE_PRIVATE);
+
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+        root.setPadding(dp(12), dp(8), dp(12), dp(8));
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            v.setPadding(dp(12), insets.getSystemWindowInsetTop() + dp(6),
+                dp(12), insets.getSystemWindowInsetBottom() + dp(6));
+            return insets;
+        });
+
+        // Header bar (AsterDroid-style minimal)
+        LinearLayout header = row();
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("ASTER  v0.5.0");
+        title.setTextSize(18);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        title.setTextColor(CYAN);
+        titleCol.addView(title);
+        connection = new TextView(this);
+        connection.setText("●  Проверяю сервер");
+        connection.setTextSize(11);
+        connection.setTextColor(ORANGE);
+        titleCol.addView(connection);
+        header.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
+
+        Button clearBtn = button("Очистить", v -> {
+            ChatMemory.clear();
+            renderChat();
+            toast("Чат очищен");
+        });
+        clearBtn.setTextSize(12);
+        header.addView(clearBtn, new LinearLayout.LayoutParams(-2, dp(38)));
+
+        View spacer = new View(this);
+        header.addView(spacer, new LinearLayout.LayoutParams(dp(6), 1));
+
+        Button cfgBtn = button("⚙", v -> settings());
+        cfgBtn.setTextSize(17);
+        header.addView(cfgBtn, new LinearLayout.LayoutParams(dp(44), dp(38)));
+        root.addView(header, new LinearLayout.LayoutParams(-1, -2));
+
+        // Compact Core orb + status row
+        LinearLayout coreRow = row();
+        coreRow.setPadding(0, dp(4), 0, dp(4));
+        core = new CoreView(this);
+        core.setOnClickListener(v -> listen());
+        coreRow.addView(core, new LinearLayout.LayoutParams(dp(74), dp(74)));
+
+        LinearLayout stCol = new LinearLayout(this);
+        stCol.setOrientation(LinearLayout.VERTICAL);
+        stCol.setPadding(dp(10), 0, 0, 0);
+        status = new TextView(this);
+        status.setText("Готов, сэр");
+        status.setTextSize(16);
+        status.setTypeface(Typeface.DEFAULT_BOLD);
+        status.setTextColor(CYAN);
+        stCol.addView(status);
+        bgStatus = new TextView(this);
+        bgStatus.setText("Фон выключен");
+        bgStatus.setTextSize(11);
+        bgStatus.setTextColor(MUTED);
+        stCol.addView(bgStatus);
+        coreRow.addView(stCol, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(coreRow, new LinearLayout.LayoutParams(-1, -2));
+
+        // Scrollable chat area
+        chatScroll = new ScrollView(this);
+        chatScroll.setFillViewport(true);
+        chatScroll.setBackground(shape(Color.rgb(9, 14, 23), Color.rgb(18, 38, 52), 16));
+        chatContainer = new LinearLayout(this);
+        chatContainer.setOrientation(LinearLayout.VERTICAL);
+        chatContainer.setPadding(dp(10), dp(10), dp(10), dp(10));
+        chatScroll.addView(chatContainer, new ScrollView.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams chatLp = new LinearLayout.LayoutParams(-1, 0, 1);
+        chatLp.setMargins(0, dp(6), 0, dp(8));
+        root.addView(chatScroll, chatLp);
+
+        // Quick toggle row
+        LinearLayout toggles = row();
+        bgToggle = button("◎ Фон: выкл", v -> toggleBackgroundWake());
+        cell(toggles, bgToggle);
+        orbToggle = button("Кружок: выкл", v -> {
+            boolean next = !prefs.getBoolean("show_orb", false);
+            prefs.edit().putBoolean("show_orb", next).apply();
+            WakeService.syncOrb();
+            refreshBgUi();
+        });
+        cell(toggles, orbToggle);
+        stopBtn = button("■ Стоп", v -> onStopClicked());
+        stopBtn.setTextColor(Color.rgb(255, 130, 145));
+        cell(toggles, stopBtn);
+        add(root, toggles, -1, 0);
+
+        // Input bar
+        LinearLayout dock = row();
+        dock.setPadding(0, dp(8), 0, 0);
+        input = new EditText(this);
+        input.setTextColor(Color.WHITE);
+        input.setHintTextColor(MUTED);
+        input.setHint("Команда или сообщение…");
+        input.setTextSize(14);
+        input.setMaxLines(4);
+        input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        input.setBackground(shape(SURFACE, BORDER, 16));
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(8000)});
+        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(0, -2, 1);
+        inLp.setMargins(0, 0, dp(6), 0);
+        dock.addView(input, inLp);
+
+        micBtn = button("🎙", v -> listen());
+        micBtn.setTextSize(18);
+        dock.addView(micBtn, new LinearLayout.LayoutParams(dp(48), dp(46)));
+
+        View sp2 = new View(this);
+        dock.addView(sp2, new LinearLayout.LayoutParams(dp(5), 1));
+
+        Button sendBtn = button("➤", v -> processInput(input.getText().toString().trim()));
+        sendBtn.setTextSize(18);
+        sendBtn.setTextColor(Color.rgb(220, 250, 255));
+        sendBtn.setBackground(shape(Color.rgb(20, 74, 96), CYAN, 14));
+        dock.addView(sendBtn, new LinearLayout.LayoutParams(dp(48), dp(46)));
+        root.addView(dock, new LinearLayout.LayoutParams(-1, -2));
+
+        setContentView(root);
+
+        if (ChatMemory.snapshot().isEmpty()) {
+            ChatMemory.add(false, "Привет, сэр. Я Астер. Могу быстро открыть приложение, найти видео на YouTube, переключить музыку, сказать время и заряд — или просто поболтать через AsterDroid.");
+        }
+        renderChat();
+
+        registerInternalReceiver(wakeUiReceiver, WakeService.ACTION_WAKE_UI);
+        registerInternalReceiver(wakeStatusReceiver, WakeService.ACTION_STATUS);
+        registerInternalReceiver(chatUpdatedReceiver, WakeService.ACTION_CHAT_UPDATED);
+
+        tts = new TextToSpeech(this, result -> {
+            if (result == TextToSpeech.SUCCESS && tts != null) {
+                voiceReady = tts.setLanguage(CommandRouter.RU) >= 0;
+                applyVoice();
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override public void onStart(String id) {}
+                    @Override public void onDone(String id) { finishSpeech(id); }
+                    @Override public void onError(String id) { finishSpeech(id); }
+                });
+            }
+        });
+
+        handleWakeIntent(getIntent());
+        refreshBgUi();
+        check();
+    }
+
+    private void registerInternalReceiver(BroadcastReceiver r, String action) {
+        IntentFilter f = new IntentFilter(action);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(r, f);
+    }
+
+    private void renderChat() {
+        ui(() -> {
+            if (chatContainer == null) return;
+            chatContainer.removeAllViews();
+            for (ChatMemory.Message msg : ChatMemory.snapshot()) {
+                LinearLayout wrap = new LinearLayout(this);
+                wrap.setOrientation(LinearLayout.HORIZONTAL);
+                wrap.setGravity(msg.fromUser ? Gravity.END : Gravity.START);
+                LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(-1, -2);
+                wlp.setMargins(msg.fromUser ? dp(42) : 0, dp(4), msg.fromUser ? 0 : dp(34), dp(4));
+
+                TextView bubble = new TextView(this);
+                bubble.setText(msg.text);
+                bubble.setTextSize(14);
+                bubble.setTextColor(msg.fromUser ? Color.WHITE : TEXT);
+                bubble.setTextIsSelectable(true);
+                bubble.setPadding(dp(12), dp(9), dp(12), dp(9));
+                bubble.setBackground(shape(
+                    msg.fromUser ? USER_BUBBLE : SURFACE,
+                    msg.fromUser ? CYAN : BORDER,
+                    14
+                ));
+                wrap.addView(bubble, new LinearLayout.LayoutParams(-2, -2));
+                chatContainer.addView(wrap, wlp);
+            }
+            chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
+        });
+    }
+
+    private void addBotMessageAndSpeak(String text) {
+        ChatMemory.add(false, text);
+        renderChat();
+        speak(text);
+    }
+
+    private void onStopClicked() {
+        if (busy) cancelJob();
+        else silence();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleWakeIntent(intent);
+    }
+
+    private void handleWakeIntent(Intent intent) {
+        if (intent != null && intent.getBooleanExtra(WakeService.EXTRA_WAKE, false)) {
+            intent.removeExtra(WakeService.EXTRA_WAKE);
+            wakePending = true;
+            if (micActive) triggerWakeGreeting();
+        }
+    }
+
+    private void triggerWakeGreeting() {
+        wakePending = false;
+        if (busy || listening || micPending || destroyed) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return;
+        WakeService.pauseMic();
+        dialogMode = true;
+        dialogSilentRetries = 0;
+        micRetries = 0;
+        input.setText("");
+        if (voiceReady && tts != null) speak("Слушаю, сэр.");
+        else scheduleMic(250);
+    }
+
+    private void toggleBackgroundWake() {
+        if (WakeService.running) {
+            Intent stop = new Intent(this, WakeService.class);
+            stop.setAction(WakeService.ACTION_STOP);
+            startService(stop);
+            prefs.edit().putBoolean("bg_wake", false).apply();
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 22);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 23);
+        }
+        startWakeServiceNow();
+    }
+
+    private void startWakeServiceNow() {
+        Intent start = new Intent(this, WakeService.class);
+        start.setAction(WakeService.ACTION_START);
+        try {
+            startForegroundService(start);
+            prefs.edit().putBoolean("bg_wake", true).apply();
+            toast("Запускаю фоновый режим «Астер»");
+            if (!Settings.canDrawOverlays(this)) {
+                ChatMemory.add(false, "Фон запущен. Для всплывающего окна поверх других приложений откройте «⚙» → «Разрешить поверх окон».");
+                renderChat();
+            }
+            refreshBgUi();
+        } catch (Exception e) {
+            ChatMemory.add(false, "Не удалось запустить фоновый сервис: " + e.getMessage());
+            renderChat();
+        }
+    }
+
+    private void openOverlaySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            toast("Не удалось открыть настройки поверх окон");
+        }
+    }
+
+    private void openBatterySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Exception e) {
+            toast("Не удалось открыть настройки батареи");
+        }
+    }
+
+    private String spkStatusSummary() {
+        int n = SpeakerAuth.sampleCount(this);
+        if (n == 0) return "Голос не записан • открыт для всех";
+        boolean lock = prefs.getBoolean("speaker_lock", false);
+        return "Образцов: " + n + " • " + (lock ? "фильтр ВКЛ" : "фильтр ВЫКЛ") + "\nПоследняя проверка: " + WakeService.lastSpkInfo;
+    }
+
+    private void enrollVoice(boolean merge, TextView spkStatus, Button spkLockBtn) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 21);
+            return;
+        }
+        if (busy || listening || micPending) {
+            toast("Подождите завершения текущей операции");
+            return;
+        }
+        AlertDialog prog = new AlertDialog.Builder(this)
+            .setTitle("Запись голоса")
+            .setMessage("Подготовка модели, подождите 1–3 сек…")
+            .setCancelable(false).show();
+        WakeService.pauseMic();
+        pool.execute(() -> {
+            AudioRecord rec = null; Model mdl = null; SpeakerModel spk = null; Recognizer r = null;
+            try {
+                File mDir = WakeService.ensureModelDir(this);
+                File sDir = WakeService.ensureSpkDir(this);
+                mdl = new Model(mDir.getAbsolutePath());
+                spk = new SpeakerModel(sDir.getAbsolutePath());
+                r = new Recognizer(mdl, 16000f);
+                r.setSpeakerModel(spk);
+                int minBuf = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                rec = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(8192, minBuf * 2));
+                if (rec.getState() != AudioRecord.STATE_INITIALIZED) throw new Exception("Микрофон не инициализирован");
+                rec.startRecording();
+                ui(() -> {
+                    prog.setTitle("Говорите сейчас (5 сек)");
+                    prog.setMessage("Скажите спокойно фразу, например:\n«Астер, открой хром, проверь время и какой заряд»");
+                });
+                short[] buf = new short[2048];
+                long end = SystemClock.uptimeMillis() + 5000;
+                while (SystemClock.uptimeMillis() < end && !destroyed) {
+                    int n = rec.read(buf, 0, buf.length);
+                    if (n > 0) r.acceptWaveForm(buf, n);
+                }
+                String res = r.getFinalResult();
+                double[] vec = SpeakerAuth.extract(res);
+                int fr = SpeakerAuth.frames(res);
+                if (vec == null || fr < 40) {
+                    ui(() -> { prog.dismiss(); toast("Речь не распознана (кадров: " + fr + "). Говорите чуть громче."); });
+                } else {
+                    SpeakerAuth.save(this, vec, merge);
+                    WakeService.reloadSpeaker();
+                    ui(() -> {
+                        prog.dismiss();
+                        spkLockBtn.setText("Только мой голос: ВКЛ");
+                        spkStatus.setText(spkStatusSummary());
+                        toast("Голос сохранён (кадров: " + fr + ")");
+                    });
+                }
+            } catch (Throwable t) {
+                ui(() -> { prog.dismiss(); toast("Ошибка записи: " + t.getMessage()); });
+            } finally {
+                if (rec != null) { try { rec.stop(); } catch (Exception ignored) {} try { rec.release(); } catch (Exception ignored) {} }
+                if (r != null) { try { r.close(); } catch (Exception ignored) {} }
+                if (spk != null) { try { spk.close(); } catch (Exception ignored) {} }
+                if (mdl != null) { try { mdl.close(); } catch (Exception ignored) {} }
+                if (WakeService.running && !inForeground) WakeService.resumeMic();
+            }
+        });
+    }
+
+    private void applyVoice() {
+        if (tts == null) return;
+        tts.setSpeechRate(prefs.getFloat("rate", 1.0f));
+        tts.setPitch(prefs.getFloat("pitch", 0.85f));
+    }
+
+    private void finishSpeech(String id) {
+        ui(() -> {
+            if (id.equals("speech" + speechId) && !busy && !listening) {
+                if (dialogMode && micActive && !micPending && !destroyed) {
+                    scheduleMic(350);
+                } else {
+                    state("Готов, сэр", CYAN, 0.2f);
+                    resumeWakeLater();
+                }
+            }
+        });
+    }
+
+    private void resumeWakeLater() {
+        if (!WakeService.running || dialogMode || listening || micPending || busy) return;
+        micHandler.postDelayed(() -> {
+            if (WakeService.running && !dialogMode && !listening && !micPending && !busy) {
+                WakeService.resumeMic();
+            }
+        }, 600);
+    }
+
+    private void speak(String text) {
+        if (!voiceReady || tts == null) {
+            state("Ответ готов", GREEN, 0.3f);
+            if (dialogMode && micActive && !micPending && !busy && !destroyed) scheduleMic(350);
+            else resumeWakeLater();
+            return;
+        }
+        int limit = Math.min(3500, TextToSpeech.getMaxSpeechInputLength());
+        String spoken = text.length() > limit ? text.substring(0, limit) : text;
+        state("Говорю", CYAN, 0.85f);
+        speechId++;
+        int result = tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "speech" + speechId);
+        if (result == TextToSpeech.ERROR) {
+            state("Не удалось озвучить ответ", ORANGE, 0.2f);
+            resumeWakeLater();
+        }
+    }
+
+    private void silence() {
+        dialogMode = false;
+        dialogSilentRetries = 0;
+        speechId++;
+        if (tts != null) tts.stop();
+        cancelMic();
+        if (!busy) {
+            state("Готов, сэр", CYAN, 0.2f);
+            resumeWakeLater();
+        }
+    }
+
+    private void releaseRecognizer() {
+        SpeechRecognizer old = recognizer;
+        recognizer = null;
+        if (old != null) {
+            try { old.cancel(); } catch (Exception ignored) {}
+            try { old.destroy(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void cancelMic() {
+        micSession++;
+        micPending = false;
+        whisperCancel.set(true);
+        boolean wasListening = listening;
+        listening = false;
+        if (wasListening && recognizer != null) {
+            try { recognizer.cancel(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void listen() {
+        if (busy) { toast("Сначала дождитесь ответа или нажмите Стоп"); return; }
+        if (listening || micPending) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 21);
+            return;
+        }
+        if (!WhisperEngine.useWhisper(this) && !SpeechRecognizer.isRecognitionAvailable(this)) {
+            state("Распознавание недоступно", RED, 0.2f);
+            toast("Проверьте службу распознавания речи или скачайте Whisper");
+            return;
+        }
+        speechId++;
+        if (tts != null) tts.stop();
+        WakeService.pauseMic();
+        dialogMode = true;
+        dialogSilentRetries = 0;
+        micRetries = 0;
+        input.setText("");
+        scheduleMic(250);
+    }
+
+    private void scheduleMic(long delay) {
+        final int session = ++micSession;
+        micPending = true;
+        WakeService.pauseMic();
+        state(micRetries == 0 ? "Подготовка микрофона" : "Восстанавливаю микрофон", CYAN, 0.5f);
+        micHandler.postDelayed(() -> {
+            if (session != micSession || destroyed || !micActive || busy) {
+                if (session == micSession) micPending = false;
+                return;
+            }
+            micPending = false;
+            startMic(session);
+        }, delay);
+    }
+
+    private void startMic(final int session) {
+        if (session != micSession || listening || destroyed) return;
+        WakeService.pauseMic();
+        if (WhisperEngine.useWhisper(this)) {
+            startWhisperMic(session);
+            return;
+        }
+        try {
+            if (recognizer == null) recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            final SpeechRecognizer current = recognizer;
+            current.setRecognitionListener(new RecognitionListener() {
+                private boolean valid() { return session == micSession && current == recognizer && listening && !destroyed; }
+                @Override public void onReadyForSpeech(Bundle b) { if (valid()) state("Слушаю, сэр", CYAN, 0.9f); }
+                @Override public void onBeginningOfSpeech() { if (valid()) state("Слушаю…", CYAN, 1.1f); }
+                @Override public void onRmsChanged(float rms) { if (valid()) core.state(CYAN, Math.max(0.25f, Math.min(1.5f, rms / 6f))); }
+                @Override public void onBufferReceived(byte[] buffer) {}
+                @Override public void onEndOfSpeech() { if (valid()) state("Распознаю…", PURPLE, 0.75f); }
+                @Override public void onError(int error) { if (valid()) microphoneError(session, error); }
+                @Override public void onPartialResults(Bundle b) {
+                    if (!valid()) return;
+                    ArrayList<String> results = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    if (results != null && !results.isEmpty()) input.setText(results.get(0));
+                }
+                @Override public void onResults(Bundle b) {
+                    if (!valid()) return;
+                    listening = false; micPending = false; micSession++; micRetries = 0; dialogSilentRetries = 0;
+                    ArrayList<String> results = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    if (results == null || results.isEmpty()) {
+                        state("Не расслышал", ORANGE, 0.2f);
+                        if (dialogMode && micActive) scheduleMic(600);
+                        else resumeWakeLater();
+                        return;
+                    }
+                    String text = results.get(0);
+                    input.setText("");
+                    processInput(text);
+                }
+                @Override public void onEvent(int eventType, Bundle params) {}
+            });
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU");
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+            listening = true;
+            state("Подключаю микрофон", CYAN, 0.6f);
+            current.startListening(intent);
+            micHandler.postDelayed(() -> {
+                if (session == micSession && listening && current == recognizer && !destroyed) {
+                    cancelMic(); releaseRecognizer(); dialogMode = false;
+                    state("Готов, сэр", ORANGE, 0.2f);
+                    resumeWakeLater();
+                }
+            }, 30000);
+        } catch (Exception e) {
+            microphoneError(session, 5);
+        }
+    }
+
+    private void startWhisperMic(final int session) {
+        final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+        whisperCancel = cancelFlag;
+        listening = true;
+        input.setText("");
+        state("Слушаю (Whisper)", CYAN, 0.85f);
+        pool.execute(() -> {
+            try {
+                WhisperRecorder.Result rec = WhisperRecorder.capture(cancelFlag, new WhisperRecorder.Callback() {
+                    @Override public void onRms(float rms) {
+                        ui(() -> {
+                            if (session == micSession && listening && !cancelFlag.get()) {
+                                core.state(CYAN, Math.max(0.25f, Math.min(1.5f, rms)));
+                            }
+                        });
+                    }
+                    @Override public void onSpeechStart() {
+                        ui(() -> {
+                            if (session == micSession && listening && !cancelFlag.get()) state("Слушаю речь", CYAN, 1.1f);
+                        });
+                    }
+                });
+                if (cancelFlag.get() || session != micSession || destroyed) return;
+                if (!rec.heardSpeech || rec.pcm == null) {
+                    ui(() -> {
+                        if (session != micSession || destroyed) return;
+                        listening = false; micPending = false; micSession++;
+                        if (dialogMode && micActive && !busy) {
+                            if (dialogSilentRetries < 2) { dialogSilentRetries++; scheduleMic(600); return; }
+                            dialogMode = false; dialogSilentRetries = 0;
+                        }
+                        state("Готов, сэр", CYAN, 0.2f);
+                        resumeWakeLater();
+                    });
+                    return;
+                }
+                ui(() -> { if (session == micSession && !destroyed) state("Распознаю (Whisper)…", PURPLE, 0.8f); });
+                String text = WhisperEngine.transcribe(this, rec.pcm, rec.length);
+                if (cancelFlag.get() || session != micSession || destroyed) return;
+                final String finalText = text == null ? "" : text.trim();
+                ui(() -> {
+                    if (session != micSession || destroyed) return;
+                    listening = false; micPending = false; micSession++; micRetries = 0; dialogSilentRetries = 0;
+                    if (finalText.isEmpty()) {
+                        state("Повторите команду", ORANGE, 0.2f);
+                        if (dialogMode && micActive) scheduleMic(550);
+                        else resumeWakeLater();
+                        return;
+                    }
+                    input.setText("");
+                    processInput(finalText);
+                });
+            } catch (Throwable t) {
+                ui(() -> {
+                    if (session != micSession || destroyed) return;
+                    listening = false; micPending = false; micSession++; dialogMode = false;
+                    state("Ошибка Whisper", RED, 0.2f);
+                    toast("Ошибка Whisper: " + t.getMessage());
+                    resumeWakeLater();
+                });
+            }
+        });
+    }
+
+    private void microphoneError(int session, int error) {
+        if (session != micSession || destroyed) return;
+        listening = false; micPending = false; micSession++;
+        if ((error == 6 || error == 7) && dialogMode && micActive && !busy) {
+            if (dialogSilentRetries < 2) { dialogSilentRetries++; scheduleMic(700); return; }
+            dialogMode = false; dialogSilentRetries = 0;
+            state("Готов, сэр", CYAN, 0.2f);
+            resumeWakeLater();
+            return;
+        }
+        if (error == 11 || error == 8 || error == 5) {
+            releaseRecognizer();
+            if (micRetries < 1 && micActive && !busy) { micRetries++; scheduleMic(1200); return; }
+        }
+        dialogMode = false;
+        state("Ошибка микрофона: " + error, ORANGE, 0.2f);
+        resumeWakeLater();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(request, permissions, grants);
+        if (request == 21 && grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) listen();
+        else if (request == 22 && grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) toggleBackgroundWake();
+        else if (request == 23) { if (!WakeService.running) startWakeServiceNow(); }
+        else if (request == 21 || request == 22) toast("Разрешите доступ к микрофону");
+    }
+
+    private void processInput(String raw) {
+        if (busy || listening || micPending) return;
+        if (raw == null || raw.trim().isEmpty()) { toast("Введите или скажите команду"); return; }
+        raw = raw.trim();
+        input.setText("");
+
+        ChatMemory.add(true, raw);
+        renderChat();
+
+        CommandRouter.Action act = CommandRouter.route(this, raw, null);
+        switch (act.type) {
+            case END_DIALOG:
+                silence();
+                ChatMemory.add(false, "Диалог на паузе.");
+                renderChat();
+                break;
+            case STOP:
+                dialogMode = false;
+                dialogSilentRetries = 0;
+                addBotMessageAndSpeak(act.arg);
+                break;
+            case SPEAK:
+                addBotMessageAndSpeak(act.arg);
+                break;
+            case CHECK_LINK:
+                check();
+                break;
+            case MEDIA_NEXT:
+                CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_NEXT);
+                addBotMessageAndSpeak("Следующий трек, сэр.");
+                break;
+            case MEDIA_PREV:
+                CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+                addBotMessageAndSpeak("Предыдущий трек, сэр.");
+                break;
+            case MEDIA_PAUSE:
+                CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_PAUSE);
+                addBotMessageAndSpeak("Пауза.");
+                break;
+            case MEDIA_PLAY:
+                CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_PLAY);
+                addBotMessageAndSpeak("Включаю.");
+                break;
+            case OPEN_SETTINGS:
+                if (CommandRouter.openSettings(this)) addBotMessageAndSpeak("Открываю настройки, сэр.");
+                else addBotMessageAndSpeak("Не удалось открыть настройки.");
+                break;
+            case OPEN_FULL_APP:
+                addBotMessageAndSpeak("Я уже открыт, сэр.");
+                break;
+            case OPEN_APP:
+                CommandRouter.openAppUi(this, act.arg,
+                    () -> addBotMessageAndSpeak("Открываю, сэр."),
+                    () -> addBotMessageAndSpeak("Не нашёл приложение " + act.arg + ", сэр."));
+                break;
+            case YOUTUBE_SEARCH:
+                if (CommandRouter.searchYouTube(this, act.arg)) addBotMessageAndSpeak("Ищу в Ютубе: " + act.arg);
+                else addBotMessageAndSpeak("Не удалось открыть поиск в Ютубе.");
+                break;
+            case WEB_SEARCH:
+                if (CommandRouter.searchWeb(this, act.arg)) addBotMessageAndSpeak("Ищу: " + act.arg);
+                else addBotMessageAndSpeak("Не удалось открыть поиск.");
+                break;
+            case ASK_AI:
+                askAI(raw);
+                break;
+        }
+    }
+
+    private void check() {
+        link("Проверяю подключение", ORANGE);
+        pool.execute(() -> {
+            try {
+                JSONObject h = Bridge.health();
+                if (!Bridge.textOnly(h)) { ui(() -> link("Проверьте режим сервера", ORANGE)); return; }
+                String token = vault.read();
+                if (token.isEmpty()) { ui(() -> link("Сервер доступен • Нужно сопряжение", ORANGE)); return; }
+                boolean ok = Bridge.auth(token);
+                ui(() -> link(ok ? "ASTER ONLINE • Текстовый режим" : "Нужно повторное сопряжение", ok ? GREEN : ORANGE));
+            } catch (Exception e) {
+                ui(() -> link("Нет связи с AsterDroid", RED));
+            }
+        });
+    }
+
+    private void pair(String code) {
+        if (!code.matches("[0-9]{6}")) { toast("Введите ровно 6 цифр"); return; }
+        link("Выполняю сопряжение", ORANGE);
+        pool.execute(() -> {
+            try {
+                JSONObject h = Bridge.health();
+                JSONObject pairing = h.optJSONObject("pairing");
+                if (!Bridge.textOnly(h) || pairing == null || !pairing.optBoolean("supported", false)) {
+                    ui(() -> link("Несовместимый режим сервера", RED));
+                    return;
+                }
+                JSONObject body = new JSONObject();
+                body.put("code", code);
+                body.put("name", "ASTER.apk");
+                Bridge.Reply r = Bridge.request("POST", "/pair", "", body.toString(), true);
+                if (r.code == 401) {
+                    ui(() -> { link("Код не принят", RED); toast("Код неверный или истёк"); });
+                    return;
+                }
+                if (r.code != 200) throw new Exception();
+                JSONObject result = new JSONObject(r.body);
+                String token = result.optString("token", "");
+                if (!result.optBoolean("ok", false) || !token.matches("[A-Za-z0-9_-]{32,128}")) throw new Exception();
+                vault.save(token);
+                if (!Bridge.auth(token)) throw new Exception();
+                ui(() -> { link("ASTER ONLINE • Текстовый режим", GREEN); addBotMessageAndSpeak("Связь с AsterDroid установлена, сэр."); });
+            } catch (Exception e) {
+                ui(() -> { link("Ошибка сопряжения", RED); toast("Проверьте сервер и авторизацию"); });
+            }
+        });
+    }
+
+    private void askAI(String raw) {
+        if (busy || listening || micPending) { toast("Система занята"); return; }
+        if (raw.getBytes(StandardCharsets.UTF_8).length > 16384) { toast("Слишком длинный запрос"); return; }
+        KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        if (km != null && km.isDeviceLocked()) { toast("Разблокируйте телефон"); return; }
+
+        String payload = ChatMemory.buildPrompt(raw);
+        if (payload.getBytes(StandardCharsets.UTF_8).length > 15500) payload = raw;
+        final String toSend = payload;
+
+        boolean keepDialog = dialogMode;
+        silence();
+        dialogMode = keepDialog;
+
+        busy = true;
+        stopRequested = false;
+        cancelSent = false;
+        job = "";
+        final int current = ++generation;
+        state("Думаю…", PURPLE, 1f);
+
+        pool.execute(() -> {
+            boolean posted = false;
+            try {
+                String token = vault.read();
+                if (token.isEmpty()) { finish(current, "Сначала подключите AsterDroid в ⚙ Настройках.", false); return; }
+                JSONObject h = Bridge.health();
+                if (!Bridge.textOnly(h)) { finish(current, "Сервер не в проверенном текстовом режиме.", false); return; }
+                if (!Bridge.auth(token)) { finish(current, "Авторизация отклонена. Проверьте сопряжение.", false); return; }
+                if (stopRequested) { finish(current, "Запрос не отправлен.", false); return; }
+                posted = true;
+                Bridge.Reply accepted = Bridge.request("POST", "/cmd", token, toSend, false);
+                if (accepted.code == 401) { finish(current, "Сервер отклонил авторизацию.", false); return; }
+                if (accepted.code == 413) { finish(current, "Запрос слишком длинный.", false); return; }
+                if (accepted.code != 200 || !accepted.job.matches("[A-Za-z0-9_-]{1,128}")) {
+                    finish(current, "Сервер занят или не выдал номер задания.", false);
+                    return;
+                }
+                job = accepted.job;
+                final String id = job;
+                if (stopRequested) sendCancel(current, id);
+
+                long deadline = SystemClock.elapsedRealtime() + 330000L;
+                while (current == generation && SystemClock.elapsedRealtime() < deadline) {
+                    Bridge.Reply r = Bridge.request("GET", "/result?id=" + id + "&wait=8", token, null, false);
+                    if (r.code == 202 || r.code == 204) { Thread.sleep(300); continue; }
+                    if (r.code == 401) { finish(current, "Авторизация отклонена.", false); return; }
+                    if (r.code != 200) { finish(current, "Не удалось получить результат. HTTP " + r.code, false); return; }
+                    if ("cancelled".equals(r.status)) { finish(current, "Задание отменено, сэр.", true); return; }
+                    if ("error".equals(r.status)) { finish(current, "Ошибка AsterDroid. Проверьте модель и лимиты.", false); return; }
+                    if ("done".equals(r.status) && !r.body.trim().isEmpty()) {
+                        finish(current, ChatMemory.cleanAiReply(r.body), true);
+                        return;
+                    }
+                    finish(current, "Получен неподтверждённый результат.", false);
+                    return;
+                }
+                finish(current, "Истекло время ожидания.", false);
+            } catch (Exception e) {
+                finish(current, posted ? "Связь прервалась. Задание могло быть принято." : "Не удалось подключиться к AsterDroid.", false);
+            }
+        });
+    }
+
+    private void finish(int current, String text, boolean success) {
+        ui(() -> {
+            if (current != generation) return;
+            busy = false;
+            job = "";
+            generation++;
+            ChatMemory.add(false, text);
+            renderChat();
+            if (success) speak(text);
+            else {
+                state("Проверьте состояние", ORANGE, 0.3f);
+                resumeWakeLater();
+            }
+        });
+    }
+
+    private void cancelJob() {
+        silence();
+        if (!busy) { toast("Нет активного задания"); return; }
+        stopRequested = true;
+        state("Запрашиваю отмену", ORANGE, 0.6f);
+        String id = job;
+        if (!id.isEmpty()) sendCancel(generation, id);
+    }
+
+    private synchronized void sendCancel(int current, String id) {
+        if (cancelSent) return;
+        cancelSent = true;
+        pool.execute(() -> {
+            try {
+                String token = vault.read();
+                if (token.isEmpty()) throw new Exception();
+                Bridge.Reply r = Bridge.request("POST", "/cancel?id=" + id, token, "", false);
+                ui(() -> {
+                    if (current != generation) return;
+                    if (r.code == 200) state("Проверяю отмену", ORANGE, 0.4f);
+                    else if (r.code == 409) state("Задание уже завершено", CYAN, 0.3f);
+                    else { cancelSent = false; toast("Отмена не подтверждена"); }
+                });
+            } catch (Exception e) {
+                ui(() -> {
+                    if (current != generation) return;
+                    cancelSent = false;
+                    toast("Нет подтверждения отмены");
+                });
+            }
+        });
+    }
+
+    private void downloadWhisperUi(TextView wStatus, Button wModeBtn) {
+        if (!WhisperEngine.nativeLoaded) { toast("Движок Whisper не встроен в сборку"); return; }
+        AlertDialog prog = new AlertDialog.Builder(this)
+            .setTitle("Загрузка Whisper base")
+            .setMessage("Подключаюсь к HuggingFace (~60 МБ)…")
+            .setCancelable(false).show();
+        pool.execute(() -> WhisperEngine.downloadModel(this, new WhisperEngine.ProgressListener() {
+            @Override public void onProgress(int pct, String status) { ui(() -> prog.setMessage(status)); }
+            @Override public void onDone(boolean ok, String message) {
+                ui(() -> {
+                    prog.dismiss();
+                    wStatus.setText(WhisperEngine.statusText(MainActivity.this));
+                    if (ok) wModeBtn.setText("Движок речи: Whisper");
+                    toast(message);
+                });
+            }
+        }));
+    }
+
+    private void toast(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+    }
+
+    private void settings() {
+        if (busy || listening || micPending) { toast("Сначала завершите текущую операцию"); return; }
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(10), dp(18), dp(18));
+        box.setBackgroundColor(BG);
+
+        add(box, label("ASTERDROID (127.0.0.1:8766)", 15, CYAN), -1, 0);
+        EditText code = new EditText(this);
+        code.setHint("Одноразовый код (6 цифр)");
+        code.setHintTextColor(MUTED);
+        code.setTextColor(Color.WHITE);
+        code.setGravity(Gravity.CENTER);
+        code.setTextSize(20);
+        code.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        code.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
+        code.setSaveEnabled(false);
+        code.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        add(box, code, -1, 8);
+        Button connect = button("Подключить ASTER", null);
+        add(box, connect, -1, 6);
+        add(box, button("Проверить связь", v -> check()), -1, 6);
+
+        add(box, label("ФОНОВЫЙ РЕЖИМ", 15, CYAN), -1, 16);
+        add(box, button("Разрешить поверх окон", v -> openOverlaySettings()), -1, 6);
+        add(box, button("Настройки батареи (без ограничений)", v -> openBatterySettings()), -1, 6);
+
+        add(box, label("РАСПОЗНАВАНИЕ РЕЧИ", 15, CYAN), -1, 16);
+        TextView wStatus = label(WhisperEngine.statusText(this), 12, MUTED);
+        add(box, wStatus, -1, 2);
+        Button wModeBtn = button(
+            "whisper".equals(prefs.getString("stt_engine", "system")) ? "Движок речи: Whisper" : "Движок речи: Системный",
+            null
+        );
+        wModeBtn.setOnClickListener(v -> {
+            String cur = prefs.getString("stt_engine", "system");
+            String next = "whisper".equals(cur) ? "system" : "whisper";
+            if ("whisper".equals(next) && !WhisperEngine.isModelReady(this)) {
+                toast("Сначала скачайте модель Whisper base");
+                return;
+            }
+            prefs.edit().putString("stt_engine", next).apply();
+            wModeBtn.setText("whisper".equals(next) ? "Движок речи: Whisper" : "Движок речи: Системный");
+            wStatus.setText(WhisperEngine.statusText(this));
+        });
+        add(box, wModeBtn, -1, 6);
+        add(box, button("Скачать Whisper base (~60 МБ)", v -> downloadWhisperUi(wStatus, wModeBtn)), -1, 6);
+        add(box, button("Удалить модель Whisper", v -> {
+            WhisperEngine.deleteModel(this);
+            prefs.edit().putString("stt_engine", "system").apply();
+            wModeBtn.setText("Движок речи: Системный");
+            wStatus.setText(WhisperEngine.statusText(this));
+            toast("Модель Whisper удалена");
+        }), -1, 6);
+
+        add(box, label("МОЙ ГОЛОС (Vosk SPK)", 15, CYAN), -1, 16);
+        TextView spkStatus = label(spkStatusSummary(), 12, MUTED);
+        add(box, spkStatus, -1, 2);
+        Button spkLockBtn = button(prefs.getBoolean("speaker_lock", false) ? "Только мой голос: ВКЛ" : "Только мой голос: ВЫКЛ", null);
+        spkLockBtn.setOnClickListener(v -> {
+            if (SpeakerAuth.load(this) == null) { toast("Сначала запишите свой голос"); return; }
+            boolean next = !prefs.getBoolean("speaker_lock", false);
+            prefs.edit().putBoolean("speaker_lock", next).apply();
+            spkLockBtn.setText(next ? "Только мой голос: ВКЛ" : "Только мой голос: ВЫКЛ");
+            spkStatus.setText(spkStatusSummary());
+            WakeService.reloadSpeaker();
+        });
+        add(box, spkLockBtn, -1, 6);
+        add(box, button("Записать мой голос (5 сек)", v -> enrollVoice(false, spkStatus, spkLockBtn)), -1, 6);
+        add(box, button("Добавить ещё образец (5 сек)", v -> enrollVoice(true, spkStatus, spkLockBtn)), -1, 6);
+        add(box, button("Сбросить голос", v -> {
+            SpeakerAuth.clear(this);
+            WakeService.reloadSpeaker();
+            spkLockBtn.setText("Только мой голос: ВЫКЛ");
+            spkStatus.setText(spkStatusSummary());
+            toast("Голос удалён");
+        }), -1, 6);
+        TextView simLbl = label(String.format(Locale.US, "Порог похожести: %.2f", prefs.getFloat("speaker_min_sim", 0.55f)), 13, MUTED);
+        add(box, simLbl, -1, 6);
+        SeekBar simBar = new SeekBar(this);
+        simBar.setMax(55);
+        simBar.setProgress(Math.round((prefs.getFloat("speaker_min_sim", 0.55f) - 0.30f) * 100));
+        simBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                float val = 0.30f + p / 100f;
+                simLbl.setText(String.format(Locale.US, "Порог похожести: %.2f", val));
+                if (fromUser) prefs.edit().putFloat("speaker_min_sim", val).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        add(box, simBar, -1, 4);
+
+        add(box, label("ГОЛОС ОТВЕТА (TTS)", 15, CYAN), -1, 16);
+        add(box, label("Скорость речи", 13, MUTED), -1, 4);
+        SeekBar speed = new SeekBar(this);
+        speed.setMax(100);
+        speed.setProgress(Math.round((prefs.getFloat("rate", 1.0f) - 0.5f) * 100));
+        add(box, speed, -1, 4);
+        add(box, label("Высота голоса", 13, MUTED), -1, 6);
+        SeekBar pitch = new SeekBar(this);
+        pitch.setMax(100);
+        pitch.setProgress(Math.round((prefs.getFloat("pitch", 0.85f) - 0.5f) * 100));
+        add(box, pitch, -1, 4);
+        add(box, button("Сохранить и проверить голос", v -> {
+            prefs.edit()
+                .putFloat("rate", 0.5f + speed.getProgress() / 100f)
+                .putFloat("pitch", 0.5f + pitch.getProgress() / 100f)
+                .apply();
+            applyVoice();
+            speak("Здравствуйте, сэр. Я Астер. Все системы готовы.");
+        }), -1, 8);
+
+        add(box, button("Забыть подключение", v ->
+            new AlertDialog.Builder(this)
+                .setTitle("Удалить данные подключения?")
+                .setMessage("Токен будет удалён из ASTER.")
+                .setPositiveButton("Удалить", (d, w) -> { vault.clear(); check(); })
+                .setNegativeButton("Назад", null).show()
+        ), -1, 10);
+
+        add(box, label("Текстовый режим • Инструменты сервера выключены", 11, MUTED), -1, 10);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle("Настройки ASTER")
+            .setView(sv)
+            .setNegativeButton("Закрыть", null)
+            .create();
+
+        connect.setOnClickListener(v -> {
+            String value = code.getText().toString().trim();
+            if (!value.matches("[0-9]{6}")) { toast("Введите 6 цифр"); return; }
+            code.setText("");
+            dialog.dismiss();
+            pair(value);
+        });
+        dialog.setOnDismissListener(d -> code.setText(""));
+        if (dialog.getWindow() != null) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.show();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        inForeground = true;
+        micActive = true;
+        WakeService.stopOverlayDialog();
+        if (core != null) core.animateCore(true);
+        refreshBgUi();
+        renderChat();
+        if (wakePending) micHandler.postDelayed(this::triggerWakeGreeting, 180);
+    }
+
+    @Override
+    protected void onPause() {
+        inForeground = false;
+        micActive = false;
+        dialogMode = false;
+        dialogSilentRetries = 0;
+        if (listening || micPending) {
+            cancelMic();
+            state("Готов, сэр", CYAN, 0.2f);
+        }
+        if (core != null) core.animateCore(false);
+        if (WakeService.running) {
+            micHandler.postDelayed(() -> {
+                if (!micActive && WakeService.running) WakeService.resumeMic();
+            }, 400);
+        }
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        generation++;
+        whisperCancel.set(true);
+        try {
+            unregisterReceiver(wakeStatusReceiver);
+            unregisterReceiver(wakeUiReceiver);
+            unregisterReceiver(chatUpdatedReceiver);
+        } catch (Exception ignored) {}
+        micHandler.removeCallbacksAndMessages(null);
+        cancelMic();
+        releaseRecognizer();
+        if (tts != null) { tts.stop(); tts.shutdown(); }
+        pool.shutdownNow();
+        super.onDestroy();
+    }
+}

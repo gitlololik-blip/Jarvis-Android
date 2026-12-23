@@ -1,0 +1,1160 @@
+package com.jarvis.voice;
+
+import android.app.*;
+import android.content.*;
+import android.content.pm.*;
+import android.graphics.*;
+import android.graphics.drawable.*;
+import android.media.*;
+import android.os.*;
+import android.provider.Settings;
+import android.speech.*;
+import android.speech.tts.*;
+import android.view.*;
+import android.widget.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.vosk.Model;
+import org.vosk.Recognizer;
+import org.vosk.SpeakerModel;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public class WakeService extends Service {
+    public static final String ACTION_START = "com.jarvis.voice.WAKE_START";
+    public static final String ACTION_STOP = "com.jarvis.voice.WAKE_STOP";
+    public static final String EXTRA_WAKE = "aster_wake_trigger";
+    public static final String ACTION_STATUS = "com.jarvis.voice.WAKE_STATUS";
+    public static final String ACTION_WAKE_UI = "com.jarvis.voice.WAKE_UI";
+    public static final String ACTION_CHAT_UPDATED = "com.jarvis.voice.CHAT_UPDATED";
+
+    private static final String CHANNEL_ID = "aster_wake_channel";
+    private static final String ALERT_CHANNEL_ID = "aster_wake_alert";
+    private static final int NOTIF_ID = 4201, ALERT_NOTIF_ID = 4202, SAMPLE_RATE = 16000;
+    private static final String MODEL_ASSET = "model-ru", MODEL_MARKER = ".ready_022";
+    private static final String SPK_ASSET = "model-spk", SPK_MARKER = ".ready_spk04";
+
+    // Verified in vosk-model-small-ru-0.22 graph/Gr.fst; non-trigger decoys absorb 'аст', 'аср', video speech
+    private static final String WAKE_GRAMMAR =
+        "[\"астер\",\"астр\",\"астор\",\"джарвис\",\"аст\",\"аср\",\"аста\",\"астро\",\"эстер\",\"арс\",\"аск\"," +
+        "\"астры\",\"остр\",\"быстр\",\"мастер\",\"кластер\",\"астра\",\"дастер\",\"кастер\",\"пастер\",\"астероид\",\"астма\",\"паста\"," +
+        "\"каста\",\"тестер\",\"постер\",\"тостер\",\"сестра\",\"остров\",\"острый\",\"альтер\",\"аспект\"," +
+        "\"стас\",\"старт\",\"стать\",\"стоп\",\"стол\",\"остап\",\"антон\",\"артур\"," +
+        "\"быстро\",\"просто\",\"после\",\"сейчас\",\"история\",\"система\",\"если\",\"только\",\"это\",\"здесь\",\"что\",\"как\",\"[unk]\"]";
+    private static final String[] WAKE_WORDS = {"астер", "астр", "астор", "джарвис"};
+
+    public static volatile boolean running = false;
+    public static volatile String statusText = "Фон выключен";
+    public static volatile String lastSpkInfo = "ещё не проверялся";
+    public static volatile String lastWakeDbg = "";
+    private static volatile boolean micPaused = false, micActiveNow = false;
+    private static volatile WakeService instance;
+
+    private final Locale ru = CommandRouter.RU;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean stopping = new AtomicBoolean(false);
+    private final Object micLock = new Object();
+    private final ExecutorService pool = Executors.newSingleThreadExecutor();
+
+    private Thread worker;
+    private Model model;
+    private SpeakerModel spkModel;
+    private volatile double[] ownerVec;
+    private Recognizer vosk;
+    private AudioRecord audioRecord;
+    private WindowManager wm;
+    private TextView orb, panelTitle, panelBody;
+    private LinearLayout panel;
+    private WindowManager.LayoutParams orbParams, panelParams;
+    private SharedPreferences prefs;
+    private Vault vault;
+    private TextToSpeech tts;
+    private SpeechRecognizer sr;
+    private PowerManager.WakeLock dialogWakeLock;
+
+    private volatile boolean ttsReady, dialogMode, srListening, srPending, aiBusy;
+    private volatile int speechId, srSession, srRetries, silentRetries, aiGen;
+    private volatile int nextMicDelay = 350;
+    private volatile AtomicBoolean bgWhisperCancel = new AtomicBoolean(false);
+    private volatile String partialLaunchedKey = "";
+    private volatile String partialLaunchedPrefix = "";
+    private volatile long lastWakeMs = 0;
+
+    public static void pauseMic() {
+        micPaused = true;
+        WakeService s = instance;
+        if (s == null) return;
+        s.endOverlayDialogInternal(false);
+        s.forceStopAudio();
+        long end = SystemClock.uptimeMillis() + 300;
+        while (micActiveNow && SystemClock.uptimeMillis() < end) {
+            try { Thread.sleep(15); } catch (InterruptedException ignored) { break; }
+        }
+        s.updateOrb(false, false);
+    }
+
+    public static void resumeMic() {
+        micPaused = false;
+        WakeService s = instance;
+        if (s == null || s.dialogMode) return;
+        synchronized (s.micLock) { s.micLock.notifyAll(); }
+        s.updateOrb(true, false);
+    }
+
+    public static void syncOrb() {
+        WakeService s = instance;
+        if (s == null) return;
+        if (s.prefs.getBoolean("show_orb", false)) s.showOrbIfAllowed();
+        else s.mainHandler.post(() -> {
+            if (s.orb != null && s.wm != null) {
+                try { s.wm.removeView(s.orb); } catch (Exception ignored) {}
+                s.orb = null;
+            }
+        });
+    }
+
+    public static void reloadSpeaker() {
+        WakeService s = instance;
+        if (s != null) s.ownerVec = SpeakerAuth.load(s);
+    }
+
+    public static void stopOverlayDialog() {
+        WakeService s = instance;
+        if (s != null) s.endOverlayDialogInternal(false);
+    }
+
+    private void forceStopAudio() {
+        synchronized (micLock) {
+            closeAudioLocked();
+            micLock.notifyAll();
+        }
+    }
+
+    private boolean isLocked() {
+        KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        return km != null && km.isDeviceLocked();
+    }
+
+    private void acquireDialogLock() {
+        try {
+            if (dialogWakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    dialogWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aster:dialog");
+                    dialogWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (dialogWakeLock != null && !dialogWakeLock.isHeld()) {
+                dialogWakeLock.acquire(30000L);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseDialogLock() {
+        try {
+            if (dialogWakeLock != null && dialogWakeLock.isHeld()) dialogWakeLock.release();
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        vault = new Vault(this);
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        createChannels();
+        initTts();
+        instance = this;
+    }
+
+    private void initTts() {
+        tts = new TextToSpeech(this, res -> {
+            if (res == TextToSpeech.SUCCESS && tts != null) {
+                ttsReady = tts.setLanguage(ru) >= 0;
+                tts.setSpeechRate(prefs.getFloat("rate", 1.0f));
+                tts.setPitch(prefs.getFloat("pitch", 0.85f));
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override public void onStart(String id) {}
+                    @Override public void onDone(String id) { onTtsDone(id); }
+                    @Override public void onError(String id) { onTtsDone(id); }
+                });
+            }
+        });
+    }
+
+    private void onTtsDone(String id) {
+        mainHandler.post(() -> {
+            if (!id.equals("bg" + speechId) || stopping.get() || aiBusy) return;
+            if (dialogMode && !MainActivity.inForeground) {
+                int d = nextMicDelay;
+                nextMicDelay = 350;
+                scheduleBgMic(d);
+            } else {
+                endOverlayDialogInternal(true);
+            }
+        });
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null ? intent.getAction() : ACTION_START;
+        if (ACTION_STOP.equals(action)) {
+            shutdownService();
+            return START_NOT_STICKY;
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            setStatus("Нет разрешения на микрофон");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        try {
+            Notification n = buildNotification("Загружаю офлайн-модель…");
+            if (Build.VERSION.SDK_INT >= 30) {
+                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            } else {
+                startForeground(NOTIF_ID, n);
+            }
+        } catch (Exception e) {
+            setStatus("Не удалось запустить фоновый микрофон");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (!running) {
+            running = true;
+            stopping.set(false);
+            micPaused = false;
+            showOrbIfAllowed();
+            setStatus("Загружаю модель «Астер»…");
+            startWorker();
+        } else {
+            showOrbIfAllowed();
+            if (!dialogMode) resumeMic();
+        }
+        return START_STICKY;
+    }
+
+    private void startWorker() {
+        worker = new Thread(() -> {
+            try {
+                File modelDir = ensureModelDir(this);
+                if (stopping.get()) return;
+                model = new Model(modelDir.getAbsolutePath());
+                ownerVec = SpeakerAuth.load(this);
+                try {
+                    File spkDir = ensureSpkDir(this);
+                    if (spkDir != null) spkModel = new SpeakerModel(spkDir.getAbsolutePath());
+                } catch (Throwable ignored) {
+                    spkModel = null;
+                }
+                try { vosk = new Recognizer(model, (float) SAMPLE_RATE, WAKE_GRAMMAR); }
+                catch (Exception e) { vosk = new Recognizer(model, (float) SAMPLE_RATE); }
+                try { if (spkModel != null) vosk.setSpeakerModel(spkModel); } catch (Exception ignored) {}
+                try { vosk.setWords(true); } catch (Exception ignored) {}
+
+                setStatus(Settings.canDrawOverlays(this)
+                    ? "Фон активен: жду «Астер»"
+                    : "Фон активен (дайте доступ поверх окон)");
+                updateNotification("Слушаю «Астер» в фоне");
+                updateOrb(true, false);
+
+                short[] buf = new short[2048];
+                while (!stopping.get() && running) {
+                    if (micPaused || dialogMode) {
+                        closeAudio();
+                        micActiveNow = false;
+                        synchronized (micLock) {
+                            if (!stopping.get() && (micPaused || dialogMode)) {
+                                try { micLock.wait(500); } catch (InterruptedException ignored) {}
+                            }
+                        }
+                        continue;
+                    }
+                    AudioRecord rec = ensureAudio();
+                    if (rec == null) {
+                        micActiveNow = false;
+                        sleepQuiet(400);
+                        continue;
+                    }
+                    micActiveNow = true;
+                    int read;
+                    try { read = rec.read(buf, 0, buf.length); }
+                    catch (Exception e) {
+                        closeAudio();
+                        micActiveNow = false;
+                        sleepQuiet(250);
+                        continue;
+                    }
+                    if (read <= 0) {
+                        if (read < 0) { closeAudio(); micActiveNow = false; sleepQuiet(250); }
+                        continue;
+                    }
+                    if (micPaused || dialogMode || stopping.get()) continue;
+                    try {
+                        if (vosk.acceptWaveForm(buf, read)) {
+                            String json = vosk.getResult();
+                            if (matchesStrictWake(json)) {
+                                vosk.reset();
+                                onWakeDetected();
+                            }
+                        }
+                    } catch (Exception e) {
+                        sleepQuiet(100);
+                    }
+                }
+            } catch (Throwable t) {
+                setStatus("Ошибка фонового движка: " + t.getMessage());
+                updateNotification("Ошибка модели «Астер»");
+                mainHandler.post(this::shutdownService);
+            } finally {
+                micActiveNow = false;
+                closeAudio();
+                releaseVosk();
+            }
+        }, "AsterWakeLoop");
+        worker.start();
+    }
+
+    private void onWakeDetected() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastWakeMs < 2000) return;
+        lastWakeMs = now;
+        micPaused = true;
+        closeAudio();
+        micActiveNow = false;
+        playFeedback();
+
+        if (MainActivity.inForeground) {
+            updateOrb(false, true);
+            Intent i = new Intent(ACTION_WAKE_UI);
+            i.setPackage(getPackageName());
+            sendBroadcast(i);
+            return;
+        }
+        mainHandler.post(this::startOverlayDialog);
+    }
+
+    private void startOverlayDialog() {
+        if (stopping.get() || !running || MainActivity.inForeground) return;
+        dialogMode = true;
+        srRetries = 0;
+        silentRetries = 0;
+        aiBusy = false;
+        acquireDialogLock();
+        if (tts != null) {
+            tts.setSpeechRate(prefs.getFloat("rate", 1.0f));
+            tts.setPitch(prefs.getFloat("pitch", 0.85f));
+        }
+        updateOrb(false, true);
+        if (!isLocked()) {
+            showPanel("Слушаю, сэр", "Говорите команду…");
+        }
+        updateNotification("Астер слушает…");
+        speakBg("Слушаю, сэр.");
+    }
+
+    private void endOverlayDialogInternal(boolean resumeVosk) {
+        dialogMode = false;
+        aiBusy = false;
+        aiGen++;
+        speechId++;
+        srSession++;
+        srPending = false;
+        bgWhisperCancel.set(true);
+        boolean was = srListening;
+        srListening = false;
+        releaseDialogLock();
+        mainHandler.post(() -> {
+            if (tts != null) { try { tts.stop(); } catch (Exception ignored) {} }
+            if (was && sr != null) { try { sr.cancel(); } catch (Exception ignored) {} }
+            hidePanel();
+            if (resumeVosk && running && !stopping.get()) {
+                updateNotification("Слушаю «Астер» в фоне");
+                mainHandler.postDelayed(() -> {
+                    if (running && !stopping.get() && !dialogMode && !MainActivity.inForeground) {
+                        micPaused = false;
+                        synchronized (micLock) { micLock.notifyAll(); }
+                        updateOrb(true, false);
+                    }
+                }, 450);
+            }
+        });
+    }
+
+    private void speakBg(String text) {
+        if (!isLocked()) setPanel("Говорю", text);
+        if (!ttsReady || tts == null) {
+            if (dialogMode && !MainActivity.inForeground && !aiBusy) scheduleBgMic(350);
+            else endOverlayDialogInternal(true);
+            return;
+        }
+        int limit = Math.min(3500, TextToSpeech.getMaxSpeechInputLength());
+        String spoken = text.length() > limit ? text.substring(0, limit) : text;
+        speechId++;
+        if (tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "bg" + speechId) == TextToSpeech.ERROR) {
+            if (dialogMode && !MainActivity.inForeground && !aiBusy) scheduleBgMic(350);
+            else endOverlayDialogInternal(true);
+        }
+    }
+
+    private void scheduleBgMic(long delay) {
+        final int session = ++srSession;
+        srPending = true;
+        boolean useW = WhisperEngine.useWhisper(this);
+        if (!isLocked()) {
+            setPanel(useW ? "Слушаю (Whisper)" : (srRetries == 0 ? "Слушаю, сэр" : "Повторяю микрофон…"), "Говорите команду…");
+        }
+        mainHandler.postDelayed(() -> {
+            if (session != srSession || !dialogMode || stopping.get() || aiBusy || MainActivity.inForeground) {
+                if (session == srSession) srPending = false;
+                return;
+            }
+            srPending = false;
+            startBgSr(session);
+        }, delay);
+    }
+
+    private void releaseSr() {
+        SpeechRecognizer old = sr;
+        sr = null;
+        if (old != null) {
+            try { old.cancel(); } catch (Exception ignored) {}
+            try { old.destroy(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void startBgSr(final int session) {
+        if (session != srSession || srListening || !dialogMode || stopping.get()) return;
+        if (WhisperEngine.useWhisper(this)) {
+            startBgWhisper(session);
+            return;
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            showPanelError("Распознавание речи недоступно");
+            return;
+        }
+        try {
+            if (sr == null) sr = SpeechRecognizer.createSpeechRecognizer(this);
+            final SpeechRecognizer cur = sr;
+            cur.setRecognitionListener(new RecognitionListener() {
+                private boolean ok() { return session == srSession && cur == sr && srListening && dialogMode && !stopping.get(); }
+                @Override public void onReadyForSpeech(Bundle b) { if (ok() && !isLocked()) setPanel("Слушаю, сэр", "Говорите…"); }
+                @Override public void onBeginningOfSpeech() { if (ok() && !isLocked()) setPanel("Слушаю…", ""); }
+                @Override public void onRmsChanged(float rms) {}
+                @Override public void onBufferReceived(byte[] b) {}
+                @Override public void onEndOfSpeech() { if (ok() && !isLocked()) setPanel("Распознаю…", ""); }
+                @Override public void onError(int err) { if (ok()) onBgSrError(session, err); }
+                @Override public void onPartialResults(Bundle b) {
+                    if (!ok()) return;
+                    ArrayList<String> l = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    if (l != null && !l.isEmpty()) {
+                        String p = l.get(0);
+                        if (!isLocked()) setPanel("Слушаю…", p);
+                        tryPartialOpenBg(p);
+                    }
+                }
+                @Override public void onResults(Bundle b) {
+                    if (!ok()) return;
+                    srListening = false; srPending = false; srSession++; srRetries = 0; silentRetries = 0;
+                    ArrayList<String> l = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    if (l == null || l.isEmpty()) { scheduleBgMic(500); return; }
+                    handleBgCommand(l.get(0));
+                }
+                @Override public void onEvent(int e, Bundle b) {}
+            });
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU");
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+            partialLaunchedKey = "";
+            partialLaunchedPrefix = "";
+            srListening = true;
+            cur.startListening(intent);
+            mainHandler.postDelayed(() -> {
+                if (session == srSession && srListening && cur == sr && !stopping.get()) {
+                    releaseSr(); srListening = false; endOverlayDialogInternal(true);
+                }
+            }, 25000);
+        } catch (Exception e) {
+            onBgSrError(session, 5);
+        }
+    }
+
+    private void startBgWhisper(final int session) {
+        final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+        bgWhisperCancel = cancelFlag;
+        srListening = true;
+        if (!isLocked()) setPanel("Слушаю (Whisper)…", "Говорите команду…");
+        pool.execute(() -> {
+            try {
+                WhisperRecorder.Result rec = WhisperRecorder.capture(cancelFlag, new WhisperRecorder.Callback() {
+                    @Override public void onRms(float rms) {}
+                    @Override public void onSpeechStart() {
+                        if (!cancelFlag.get() && session == srSession && dialogMode && !isLocked()) {
+                            setPanel("Слушаю речь (Whisper)…", "");
+                        }
+                    }
+                });
+                if (cancelFlag.get() || session != srSession || !dialogMode || stopping.get()) {
+                    srListening = false;
+                    return;
+                }
+                if (!rec.heardSpeech || rec.pcm == null) {
+                    srListening = false;
+                    mainHandler.post(() -> {
+                        if (session != srSession || !dialogMode || stopping.get()) return;
+                        if (silentRetries < 2) { silentRetries++; scheduleBgMic(500); }
+                        else endOverlayDialogInternal(true);
+                    });
+                    return;
+                }
+                if (!isLocked()) setPanel("Распознаю (Whisper)…", "Обработка на телефоне…");
+                String text = WhisperEngine.transcribe(this, rec.pcm, rec.length);
+                if (cancelFlag.get() || session != srSession || !dialogMode || stopping.get()) {
+                    srListening = false;
+                    return;
+                }
+                srListening = false; srPending = false; srSession++; srRetries = 0; silentRetries = 0;
+                final String finalText = text == null ? "" : text.trim();
+                mainHandler.post(() -> {
+                    if (finalText.isEmpty()) {
+                        if (dialogMode && !stopping.get()) scheduleBgMic(450);
+                    } else {
+                        handleBgCommand(finalText);
+                    }
+                });
+            } catch (Throwable t) {
+                srListening = false;
+                mainHandler.post(() -> {
+                    if (session == srSession && dialogMode && !stopping.get()) {
+                        showPanelError("Whisper: " + (t.getMessage() == null ? "ошибка" : t.getMessage()));
+                    }
+                });
+            }
+        });
+    }
+
+    private void onBgSrError(int session, int err) {
+        srListening = false; srPending = false; srSession++;
+        if ((err == 6 || err == 7) && dialogMode) {
+            if (silentRetries < 2) { silentRetries++; scheduleBgMic(600); return; }
+            endOverlayDialogInternal(true);
+            return;
+        }
+        if ((err == 11 || err == 8 || err == 5) && dialogMode) {
+            releaseSr();
+            if (srRetries < 1) { srRetries++; scheduleBgMic(1100); return; }
+        }
+        if (isLocked()) {
+            speakBg("Не удалось распознать речь при заблокированном экране.");
+            dialogMode = false;
+            return;
+        }
+        showPanelError("Фон микрофона недоступен (ошибка " + err + "). Нажмите ↗");
+    }
+
+    private void showPanelError(String msg) {
+        setPanel("Aster", msg);
+        if (!Settings.canDrawOverlays(this)) {
+            Intent open = new Intent(this, MainActivity.class);
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            open.putExtra(EXTRA_WAKE, true);
+            postWakeAlert(open);
+        }
+        mainHandler.postDelayed(() -> {
+            if (dialogMode && !aiBusy) endOverlayDialogInternal(true);
+        }, 3500);
+    }
+
+    private void tryPartialOpenBg(String partialRaw) {
+        if (!partialLaunchedKey.isEmpty() || isLocked()) return;
+        CommandRouter.PartialHit hit = CommandRouter.findPartialApp(partialRaw);
+        if (hit == null) return;
+        partialLaunchedPrefix = hit.prefix;
+        partialLaunchedKey = hit.key;
+        if (!openAppBgInternal(hit.key, true)) {
+            partialLaunchedKey = "";
+            partialLaunchedPrefix = "";
+        }
+    }
+
+    private void handleBgCommand(String raw) {
+        String text = CommandRouter.stripWake(raw);
+        if (!isLocked()) setPanel("Вы сказали", raw);
+
+        String lastApp = partialLaunchedKey;
+        String already = partialLaunchedPrefix;
+        partialLaunchedPrefix = "";
+        partialLaunchedKey = "";
+
+        String toRoute = raw;
+        if (!already.isEmpty() && text.startsWith(already)) {
+            String rest = text.substring(already.length()).replaceFirst("^(?:и|а|потом|затем|дальше)\\s+", "").trim();
+            if (rest.isEmpty()) {
+                nextMicDelay = 700;
+                speakBg("Открыл, сэр. Что дальше?");
+                return;
+            }
+            toRoute = rest;
+        }
+
+        CommandRouter.Action act = CommandRouter.route(this, toRoute, lastApp);
+        if (isLocked() && !act.allowedWhenLocked) {
+            speakBg("Сначала разблокируйте телефон, сэр.");
+            return;
+        }
+
+        switch (act.type) {
+            case END_DIALOG:
+                endOverlayDialogInternal(true);
+                break;
+            case STOP:
+                dialogMode = false;
+                speakBg(act.arg);
+                break;
+            case SPEAK:
+            case CHECK_LINK:
+                speakBg(act.type == CommandRouter.Type.CHECK_LINK ? "Откройте Aster для проверки связи." : act.arg);
+                break;
+            case MEDIA_NEXT:
+                CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_NEXT);
+                nextMicDelay = 600;
+                speakBg("Следующий трек, сэр.");
+                break;
+            case MEDIA_PREV:
+                CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+                nextMicDelay = 600;
+                speakBg("Предыдущий трек, сэр.");
+                break;
+            case MEDIA_PAUSE:
+                CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_PAUSE);
+                nextMicDelay = 600;
+                speakBg("Пауза.");
+                break;
+            case MEDIA_PLAY:
+                CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_PLAY);
+                nextMicDelay = 600;
+                speakBg("Включаю.");
+                break;
+            case OPEN_FULL_APP:
+                openFullApp();
+                break;
+            case OPEN_SETTINGS:
+                if (CommandRouter.openSettings(this)) {
+                    nextMicDelay = 800;
+                    speakBg("Открываю настройки, сэр.");
+                } else {
+                    speakBg("Не удалось открыть настройки.");
+                }
+                break;
+            case OPEN_APP:
+                openAppBgInternal(act.arg, false);
+                break;
+            case YOUTUBE_SEARCH:
+                if (CommandRouter.searchYouTube(this, act.arg)) {
+                    nextMicDelay = 900;
+                    speakBg("Ищу в Ютубе: " + act.arg);
+                } else {
+                    speakBg("Не удалось открыть поиск в Ютубе.");
+                }
+                break;
+            case WEB_SEARCH:
+                if (CommandRouter.searchWeb(this, act.arg)) {
+                    nextMicDelay = 900;
+                    speakBg("Ищу: " + act.arg);
+                } else {
+                    speakBg("Не удалось открыть поиск.");
+                }
+                break;
+            case ASK_AI:
+                askAiBg(raw);
+                break;
+        }
+    }
+
+    private void openFullApp() {
+        endOverlayDialogInternal(false);
+        Intent open = new Intent(this, MainActivity.class);
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        try { startActivity(open); } catch (Exception ignored) {}
+    }
+
+    private boolean openAppBgInternal(String name, boolean silentPartial) {
+        if ("настройки".equals(name) || "настройки телефона".equals(name)) {
+            if (CommandRouter.openSettings(this)) {
+                nextMicDelay = 800;
+                if (silentPartial) setPanel("Открываю настройки…", "Договаривайте команду");
+                else speakBg("Открываю настройки, сэр.");
+                return true;
+            }
+            if (!silentPartial) speakBg("Не удалось открыть настройки.");
+            return false;
+        }
+        List<ResolveInfo> m = CommandRouter.findApps(this, name);
+        if (m.isEmpty()) {
+            if (!silentPartial) speakBg("Не нашёл приложение " + name + ", сэр.");
+            return false;
+        }
+        if (CommandRouter.launchInfo(this, m.get(0))) {
+            nextMicDelay = 800;
+            if (silentPartial) setPanel("Открываю…", "Договаривайте команду");
+            else speakBg("Открываю, сэр.");
+            return true;
+        }
+        if (!silentPartial) speakBg("Не удалось запустить приложение.");
+        return false;
+    }
+
+    private void notifyChatUpdated() {
+        Intent i = new Intent(ACTION_CHAT_UPDATED);
+        i.setPackage(getPackageName());
+        sendBroadcast(i);
+    }
+
+    private void askAiBg(String prompt) {
+        if (isLocked()) {
+            speakBg("Сначала разблокируйте телефон, сэр.");
+            return;
+        }
+        if (prompt.getBytes(StandardCharsets.UTF_8).length > 16384) {
+            speakBg("Слишком длинный запрос.");
+            return;
+        }
+        ChatMemory.add(true, prompt);
+        notifyChatUpdated();
+        String payload = ChatMemory.buildPrompt(prompt);
+        if (payload.getBytes(StandardCharsets.UTF_8).length > 15500) {
+            payload = prompt;
+        }
+        final String toSend = payload;
+
+        aiBusy = true;
+        final int cur = ++aiGen;
+        setPanel("Думаю…", prompt);
+        pool.execute(() -> {
+            try {
+                String token = vault.read();
+                if (token.isEmpty()) {
+                    finishAiBg(cur, "Сначала выполните сопряжение в приложении Aster.", false);
+                    return;
+                }
+                JSONObject h = Bridge.health();
+                if (!Bridge.textOnly(h) || !Bridge.auth(token)) {
+                    finishAiBg(cur, "Проверьте сервер AsterDroid и сопряжение.", false);
+                    return;
+                }
+                if (cur != aiGen || !dialogMode) return;
+                Bridge.Reply acc = Bridge.request("POST", "/cmd", token, toSend, false);
+                if (acc.code != 200 || !acc.job.matches("[A-Za-z0-9_-]{1,128}")) {
+                    finishAiBg(cur, "Сервер занят или отклонил запрос.", false);
+                    return;
+                }
+                long deadline = SystemClock.elapsedRealtime() + 180000L;
+                while (cur == aiGen && dialogMode && SystemClock.elapsedRealtime() < deadline) {
+                    Bridge.Reply r = Bridge.request("GET", "/result?id=" + acc.job + "&wait=8", token, null, false);
+                    if (r.code == 202 || r.code == 204) { sleepQuiet(250); continue; }
+                    if (r.code == 200 && "done".equals(r.status) && !r.body.trim().isEmpty()) {
+                        finishAiBg(cur, ChatMemory.cleanAiReply(r.body), true);
+                        return;
+                    }
+                    if ("cancelled".equals(r.status)) {
+                        finishAiBg(cur, "Отменено.", false);
+                        return;
+                    }
+                    finishAiBg(cur, "Ошибка AsterDroid.", false);
+                    return;
+                }
+                if (cur == aiGen) finishAiBg(cur, "Истекло время ожидания.", false);
+            } catch (Exception e) {
+                finishAiBg(cur, "Нет связи с AsterDroid.", false);
+            }
+        });
+    }
+
+    private void finishAiBg(int cur, String text, boolean saveToMemory) {
+        if (saveToMemory) {
+            ChatMemory.add(false, text);
+            notifyChatUpdated();
+        }
+        mainHandler.post(() -> {
+            if (cur != aiGen) return;
+            aiBusy = false;
+            if (dialogMode && !MainActivity.inForeground && !stopping.get()) speakBg(text);
+        });
+    }
+
+    private AudioRecord ensureAudio() {
+        synchronized (micLock) {
+            if (audioRecord != null) {
+                if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) return audioRecord;
+                closeAudioLocked();
+            }
+            int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            int bufSize = Math.max(8192, minBuf * 2);
+            for (int src : new int[]{MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC}) {
+                try {
+                    AudioRecord rec = new AudioRecord(src, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
+                    if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
+                        rec.startRecording();
+                        if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                            audioRecord = rec;
+                            return rec;
+                        }
+                    }
+                    rec.release();
+                } catch (Exception ignored) {}
+            }
+            return null;
+        }
+    }
+
+    private void closeAudio() {
+        synchronized (micLock) { closeAudioLocked(); }
+    }
+
+    private void closeAudioLocked() {
+        if (audioRecord != null) {
+            try { if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) audioRecord.stop(); } catch (Exception ignored) {}
+            try { audioRecord.release(); } catch (Exception ignored) {}
+            audioRecord = null;
+        }
+    }
+
+    private void releaseVosk() {
+        if (vosk != null) { try { vosk.close(); } catch (Exception ignored) {} vosk = null; }
+        if (spkModel != null) { try { spkModel.close(); } catch (Exception ignored) {} spkModel = null; }
+        if (model != null) { try { model.close(); } catch (Exception ignored) {} model = null; }
+    }
+
+    private boolean matchesStrictWake(String json) {
+        if (json == null || json.isEmpty()) return false;
+        try {
+            JSONObject obj = new JSONObject(json);
+            JSONArray arr = obj.optJSONArray("result");
+            if (arr == null || arr.length() == 0 || arr.length() > 3) return false;
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            boolean media = am != null && am.isMusicActive();
+            boolean hit = false;
+            String bestDbg = "";
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject w = arr.getJSONObject(i);
+                String word = CommandRouter.norm(w.optString("word", ""));
+                double conf = w.optDouble("conf", 0.0);
+                double dur = w.optDouble("end", 0.0) - w.optDouble("start", 0.0);
+                if (!word.isEmpty() && !"[unk]".equals(word)) {
+                    bestDbg = String.format(Locale.US, "%s (%.2f, %.2fs)", word, conf, dur);
+                }
+                for (String target : WAKE_WORDS) {
+                    double minConf = "астор".equals(target) ? (media ? 0.84 : 0.70) : (media ? 0.72 : 0.60);
+                    double maxDur = "астр".equals(target) ? 1.15 : 1.30;
+                    if (word.equals(target) && conf >= minConf && dur >= 0.18 && dur <= maxDur) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) break;
+            }
+            if (!bestDbg.isEmpty()) {
+                lastWakeDbg = bestDbg;
+                setStatus("Слышал: " + bestDbg + (hit ? " ✓" : ""));
+            }
+            if (!hit) return false;
+            if (prefs.getBoolean("speaker_lock", false)) {
+                double[] owner = ownerVec != null ? ownerVec : SpeakerAuth.load(this);
+                if (owner != null) {
+                    ownerVec = owner;
+                    double[] cur = SpeakerAuth.extract(json);
+                    if (cur == null) {
+                        lastSpkInfo = "мало звука (кадров: " + SpeakerAuth.frames(json) + ")";
+                        return false;
+                    }
+                    double sim = SpeakerAuth.cosine(owner, cur);
+                    double minSim = prefs.getFloat("speaker_min_sim", 0.55f);
+                    boolean pass = sim >= minSim;
+                    lastSpkInfo = String.format(Locale.US, "%.2f (%s)", sim, pass ? "принят" : "чужой");
+                    return pass;
+                }
+            }
+            return true;
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private void playFeedback() {
+        try {
+            Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v != null && v.hasVibrator()) {
+                v.vibrate(VibrationEffect.createOneShot(70, VibrationEffect.DEFAULT_AMPLITUDE));
+            }
+        } catch (Exception ignored) {}
+        try {
+            ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55);
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 120);
+            mainHandler.postDelayed(tg::release, 260);
+        } catch (Exception ignored) {}
+    }
+
+    private void postWakeAlert(Intent open) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        PendingIntent pi = PendingIntent.getActivity(this, 10, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new Notification.Builder(this, ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.jarvis_icon).setContentTitle("Aster")
+            .setContentText("Нажмите, чтобы открыть голосовой ввод")
+            .setContentIntent(pi).setAutoCancel(true).setTimeoutAfter(8000).build();
+        try { nm.notify(ALERT_NOTIF_ID, n); } catch (Exception ignored) {}
+    }
+
+    public static File ensureModelDir(Context c) throws IOException {
+        return ensureAssetDir(c, MODEL_ASSET, "vosk-model-ru", MODEL_MARKER, "am/final.mdl");
+    }
+
+    public static File ensureSpkDir(Context c) throws IOException {
+        return ensureAssetDir(c, SPK_ASSET, "vosk-model-spk", SPK_MARKER, "final.ext.raw");
+    }
+
+    private static File ensureAssetDir(Context c, String asset, String folder, String markerName, String checkFile) throws IOException {
+        File target = new File(c.getFilesDir(), folder);
+        File marker = new File(target, markerName), check = new File(target, checkFile);
+        if (marker.exists() && check.exists()) return target;
+        deleteRecursiveStatic(target);
+        if (!target.mkdirs()) throw new IOException("Cannot create dir: " + folder);
+        copyAssetFolderStatic(c, asset, target);
+        if (!check.exists()) throw new IOException("Files missing in assets/" + asset);
+        try (FileOutputStream out = new FileOutputStream(marker)) { out.write('1'); }
+        return target;
+    }
+
+    private static void copyAssetFolderStatic(Context c, String assetPath, File dst) throws IOException {
+        String[] list = c.getAssets().list(assetPath);
+        if (list != null && list.length > 0) {
+            if (!dst.exists() && !dst.mkdirs()) throw new IOException("mkdir failed: " + dst);
+            for (String e : list) copyAssetFolderStatic(c, assetPath + "/" + e, new File(dst, e));
+        } else {
+            File p = dst.getParentFile();
+            if (p != null && !p.exists()) p.mkdirs();
+            try (InputStream in = c.getAssets().open(assetPath); OutputStream out = new FileOutputStream(dst)) {
+                byte[] b = new byte[16384];
+                int n;
+                while ((n = in.read(b)) != -1) out.write(b, 0, n);
+            }
+        }
+    }
+
+    private static void deleteRecursiveStatic(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] k = f.listFiles();
+            if (k != null) for (File c : k) deleteRecursiveStatic(c);
+        }
+        f.delete();
+    }
+
+    private void showPanel(String title, String body) {
+        if (!Settings.canDrawOverlays(this)) return;
+        if (panel == null) {
+            panel = new LinearLayout(this);
+            panel.setOrientation(LinearLayout.VERTICAL);
+            panel.setPadding(dp(14), dp(10), dp(14), dp(10));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.argb(242, 8, 20, 32));
+            bg.setCornerRadius(dp(18));
+            bg.setStroke(dp(1), Color.rgb(73, 222, 255));
+            panel.setBackground(bg);
+
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            panelTitle = new TextView(this);
+            panelTitle.setTextColor(Color.rgb(73, 222, 255));
+            panelTitle.setTextSize(14);
+            panelTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            top.addView(panelTitle, new LinearLayout.LayoutParams(0, -2, 1));
+
+            TextView openBtn = new TextView(this);
+            openBtn.setText(" ↗ ");
+            openBtn.setTextSize(16);
+            openBtn.setTextColor(Color.rgb(200, 240, 255));
+            openBtn.setOnClickListener(v -> openFullApp());
+            top.addView(openBtn);
+
+            TextView stopBtn = new TextView(this);
+            stopBtn.setText("  ■ ");
+            stopBtn.setTextSize(15);
+            stopBtn.setTextColor(Color.rgb(255, 110, 120));
+            stopBtn.setOnClickListener(v -> endOverlayDialogInternal(true));
+            top.addView(stopBtn);
+
+            panel.addView(top);
+            panelBody = new TextView(this);
+            panelBody.setTextColor(Color.rgb(230, 245, 252));
+            panelBody.setTextSize(14);
+            panelBody.setMaxLines(4);
+            panelBody.setPadding(0, dp(4), 0, 0);
+            panel.addView(panelBody);
+
+            panelParams = new WindowManager.LayoutParams(
+                getResources().getDisplayMetrics().widthPixels - dp(28),
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            );
+            panelParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            panelParams.y = dp(48);
+            try { wm.addView(panel, panelParams); } catch (Exception e) { panel = null; return; }
+        }
+        setPanel(title, body);
+    }
+
+    private void setPanel(String title, String body) {
+        mainHandler.post(() -> {
+            if (panelTitle != null) panelTitle.setText(title);
+            if (panelBody != null) panelBody.setText(body == null ? "" : body);
+        });
+    }
+
+    private void hidePanel() {
+        if (panel != null && wm != null) {
+            try { wm.removeView(panel); } catch (Exception ignored) {}
+            panel = null; panelTitle = null; panelBody = null;
+        }
+    }
+
+    private void showOrbIfAllowed() {
+        mainHandler.post(() -> {
+            if (!running || stopping.get() || orb != null || !prefs.getBoolean("show_orb", false) || !Settings.canDrawOverlays(this)) return;
+            int size = dp(48);
+            orb = new TextView(this);
+            orb.setText("A"); orb.setTextSize(18);
+            orb.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            orb.setTextColor(Color.rgb(220, 250, 255));
+            orb.setGravity(Gravity.CENTER);
+            orb.setBackground(orbBg(Color.rgb(6, 40, 56), Color.rgb(73, 222, 255)));
+            orb.setAlpha(0.88f);
+            orbParams = new WindowManager.LayoutParams(size, size, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT);
+            orbParams.gravity = Gravity.TOP | Gravity.START;
+            orbParams.x = prefs.getInt("orb_x", dp(12));
+            orbParams.y = prefs.getInt("orb_y", dp(260));
+            orb.setOnTouchListener(new View.OnTouchListener() {
+                float sx, sy; int ox, oy; boolean drag;
+                @Override public boolean onTouch(View v, MotionEvent e) {
+                    if (orbParams == null || wm == null) return false;
+                    if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                        sx = e.getRawX(); sy = e.getRawY(); ox = orbParams.x; oy = orbParams.y; drag = false; return true;
+                    } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                        int dx = Math.round(e.getRawX() - sx), dy = Math.round(e.getRawY() - sy);
+                        if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) {
+                            drag = true; orbParams.x = Math.max(0, ox + dx); orbParams.y = Math.max(dp(40), oy + dy);
+                            try { wm.updateViewLayout(orb, orbParams); } catch (Exception ignored) {}
+                        }
+                        return true;
+                    } else if (e.getAction() == MotionEvent.ACTION_UP) {
+                        if (drag) prefs.edit().putInt("orb_x", orbParams.x).putInt("orb_y", orbParams.y).apply();
+                        else if (dialogMode) endOverlayDialogInternal(true);
+                        else { lastWakeMs = 0; onWakeDetected(); }
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            try { wm.addView(orb, orbParams); } catch (Exception e) { orb = null; }
+        });
+    }
+
+    private void updateOrb(boolean listeningBg, boolean woken) {
+        mainHandler.post(() -> {
+            if (orb == null) return;
+            if (woken) { orb.setText("•"); orb.setAlpha(1f); orb.setBackground(orbBg(Color.rgb(46, 20, 74), Color.rgb(190, 120, 255))); }
+            else if (listeningBg) { orb.setText("A"); orb.setAlpha(0.88f); orb.setBackground(orbBg(Color.rgb(6, 40, 56), Color.rgb(73, 222, 255))); }
+            else { orb.setText("A"); orb.setAlpha(0.45f); orb.setBackground(orbBg(Color.rgb(14, 24, 34), Color.rgb(114, 148, 167))); }
+        });
+    }
+
+    private GradientDrawable orbBg(int fill, int stroke) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL); g.setColor(fill); g.setStroke(dp(2), stroke); return g;
+    }
+
+    private void removeOverlays() {
+        mainHandler.post(() -> {
+            hidePanel();
+            if (orb != null && wm != null) { try { wm.removeView(orb); } catch (Exception ignored) {} orb = null; }
+        });
+    }
+
+    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+
+    private void createChannels() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Фоновое ожидание «Астер»", NotificationManager.IMPORTANCE_LOW);
+        ch.setShowBadge(false);
+        nm.createNotificationChannel(ch);
+        nm.createNotificationChannel(new NotificationChannel(ALERT_CHANNEL_ID, "Вызов «Астер»", NotificationManager.IMPORTANCE_HIGH));
+    }
+
+    private Notification buildNotification(String text) {
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+        Intent open = new Intent(this, MainActivity.class);
+        open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        Intent stop = new Intent(this, WakeService.class);
+        stop.setAction(ACTION_STOP);
+        return new Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.jarvis_icon).setContentTitle("Aster").setContentText(text)
+            .setContentIntent(PendingIntent.getActivity(this, 1, open, flags)).setOngoing(true)
+            .addAction(new Notification.Action.Builder(
+                Icon.createWithResource(this, R.drawable.jarvis_icon), "Выключить",
+                PendingIntent.getService(this, 2, stop, flags)).build()).build();
+    }
+
+    private void updateNotification(String text) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null && running) {
+            try { nm.notify(NOTIF_ID, buildNotification(text)); } catch (Exception ignored) {}
+        }
+    }
+
+    private void setStatus(String s) {
+        statusText = s;
+        Intent i = new Intent(ACTION_STATUS);
+        i.setPackage(getPackageName());
+        sendBroadcast(i);
+    }
+
+    private void sleepQuiet(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
+    }
+
+    private void shutdownService() {
+        if (stopping.getAndSet(true)) return;
+        running = false; dialogMode = false; micPaused = true; aiGen++;
+        bgWhisperCancel.set(true);
+        releaseDialogLock();
+        mainHandler.post(this::releaseSr);
+        if (tts != null) { try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {} tts = null; }
+        closeAudio(); removeOverlays(); pool.shutdownNow();
+        setStatus("Фон выключен");
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    @Override
+    public void onDestroy() {
+        stopping.set(true); running = false; dialogMode = false; micPaused = true; aiGen++;
+        bgWhisperCancel.set(true);
+        releaseDialogLock();
+        releaseSr();
+        if (tts != null) { try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {} tts = null; }
+        closeAudio(); removeOverlays(); pool.shutdownNow();
+        if (instance == this) instance = null;
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
+}
