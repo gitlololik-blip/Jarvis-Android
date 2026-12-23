@@ -605,7 +605,7 @@ public class WakeService extends Service {
 
         CommandRouter.Action act = CommandRouter.route(this, toRoute, lastApp);
         if (isLocked() && !act.allowedWhenLocked) {
-            speakBg("Сначала разблокируйте телефон, сэр.");
+            speakBg("Сначала разблокируйте телефон, сэр. Я услышал: " + raw);
             return;
         }
 

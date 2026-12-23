@@ -71,18 +71,18 @@ public class CommandRouter {
 
     public static final Locale RU = new Locale("ru", "RU");
 
-    private static final String WAKE_PREFIX = "^(?:астер|астор|астр|aster|арвис|джарвис)(?:\\s+|$)";
+    private static final String WAKE_PREFIX = "^(?:астер|астор|астр|aster|арвис|джарвис|джорвис)(?:\\s+|$)";
     private static final String OPEN_VERBS =
         "открой|открою|откроешь|открывай|открыть|запусти|запущу|запускай|включи|включу|зайди в|заходи в";
 
     private static final Pattern YT_SEARCH_FULL = Pattern.compile(
-        "^(?:(?:зайди|заходи|открой|открою|перейди)\\s+(?:в\\s+|на\\s+)?)?" +
+        "^(?:(?:зайди|заходи|открой|открою|перейди|про|в)\\s+(?:в\\s+|на\\s+)?)?" +
         "(?:ютуб|ютюб|ютубчик|youtube)\\s+(?:и\\s+)?" +
-        "(?:найди|поищи|напиши в поисковике|введи в поиске|вбей в поиске|поиск|включи)\\s+" +
+        "(?:найди|поищи|напиши в поисковике|введи в поиске|вбей в поиске|напиши в поиске|поиск|включи)\\s+" +
         "(?:(?:мне|видео|ролик)\\s+)?(.+)$"
     );
     private static final Pattern YT_SEARCH_IN = Pattern.compile(
-        "^(?:найди|поищи|поиск|включи|напиши в поисковике|введи в поиске)\\s+" +
+        "^(?:найди|поищи|поиск|включи|напиши в поисковике|введи в поиске|напиши в поиске)\\s+" +
         "(?:в\\s+|на\\s+)(?:ютубе|ютуб|ютюбе|ютюб|youtube)\\s+(?:(?:мне|видео|ролик)\\s+)?(.+)$"
     );
     private static final Pattern YT_SEARCH_END = Pattern.compile(
@@ -90,6 +90,9 @@ public class CommandRouter {
     );
     private static final Pattern WEB_SEARCH = Pattern.compile(
         "^(?:погугли|найди в гугле|поищи в гугле|найди в интернете|поищи в интернете|найди в браузере|в гугле найди)\\s+(.+)$"
+    );
+    private static final Pattern SEARCH_BOX = Pattern.compile(
+        "^(?:напиши|вбей|введи|впиши|поищи|найди)\\s+в\\s+(?:поисковике|поиске|строке поиска)\\s+(.+)$"
     );
     private static final Pattern OPEN_CMD = Pattern.compile(
         "^(?:" + OPEN_VERBS + ")\\s+(?:(?:приложение|программу)\\s+)?(.+)$"
@@ -285,13 +288,26 @@ public class CommandRouter {
             return new Action(Type.WEB_SEARCH, cleanQuery(wm.group(1)), false);
         }
 
-        // Lock / turn off screen
-        if (text.matches("выключи экран|заблокируй экран|заблокируй телефон|закрой экран|погаси экран|выруби экран|блокировка экрана|усыпи телефон")) {
+        // "напиши в поисковике ..." -> YouTube search if recent chat mentioned YouTube, else web search
+        Matcher sbm = SEARCH_BOX.matcher(text);
+        if (sbm.matches()) {
+            String q = cleanQuery(sbm.group(1));
+            if (recentMentionsYouTube()) {
+                return new Action(Type.YOUTUBE_SEARCH, q, false);
+            }
+            return new Action(Type.WEB_SEARCH, q, false);
+        }
+
+        // Lock / turn off screen (tolerates polite/extra words)
+        if (text.matches(".*(?:выключи|заблокируй|закрой|погаси|выруби)\\s+(?:мне\\s+)?(?:экран|телефон).*")
+            || text.matches("блокировка экрана|усыпи телефон")) {
             return new Action(Type.ACC_LOCK_SCREEN, "", false);
         }
 
-        // Experimental local-only PIN unlock (requires user opt-in + saved PIN + Accessibility)
-        if (text.matches("разблокируй экран|разблокируй телефон|разблокируй|открой экран|сними блокировку|разблокировка")) {
+        // Experimental local-only PIN unlock (tolerates STT typos like "разбакируй" and extra words)
+        if (text.matches(".*(?:разблокир|разбакир|разблоч)\\p{L}*.*")
+            || text.matches(".*(?:открой|включи)\\s+(?:мне\\s+)?(?:экран|телефон).*")
+            || text.matches(".*сними\\s+блок\\p{L}*.*")) {
             return new Action(Type.UNLOCK_SCREEN, "", true);
         }
 
@@ -353,6 +369,18 @@ public class CommandRouter {
     private static boolean isYouTubeKey(String key) {
         String k = norm(key);
         return "youtube".equals(k) || "ютуб".equals(k) || "ютюб".equals(k) || "ютубчик".equals(k);
+    }
+
+    private static boolean recentMentionsYouTube() {
+        List<ChatMemory.Message> hist = ChatMemory.snapshot();
+        int start = Math.max(0, hist.size() - 4);
+        for (int i = hist.size() - 1; i >= start; i--) {
+            String t = hist.get(i).text == null ? "" : hist.get(i).text.toLowerCase(RU);
+            if (t.contains("youtube") || t.contains("ютуб") || t.contains("ютюб")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String cleanQuery(String q) {
