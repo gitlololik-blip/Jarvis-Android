@@ -205,7 +205,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTER  v0.7.1");
+        title.setText("ASTER  v0.7.2");
         title.setTextSize(18);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);

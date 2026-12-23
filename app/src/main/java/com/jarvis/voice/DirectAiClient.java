@@ -46,8 +46,8 @@ public class DirectAiClient {
     }
 
     public static String defaultModel(String p) {
-        if (PROV_GEMINI.equals(p)) return "gemini-2.5-flash";
-        if (PROV_GROQ.equals(p)) return "llama-3.3-70b-versatile";
+        if (PROV_GEMINI.equals(p)) return "gemini-3.8-flash";
+        if (PROV_GROQ.equals(p)) return "openai/gpt-oss-120b";
         if (PROV_OPENROUTER.equals(p)) return "openrouter/free";
         return "";
     }
@@ -121,8 +121,9 @@ public class DirectAiClient {
             .put("parts", new JSONArray().put(new JSONObject().put("text", userPrompt))));
         body.put("contents", contents);
 
-        HttpURLConnection conn = openPost(url, body.toString());
-        conn.setRequestProperty("x-goog-api-key", apiKey);
+        java.util.Map<String, String> headers = new java.util.HashMap<>();
+        headers.put("x-goog-api-key", apiKey);
+        HttpURLConnection conn = openPost(url, body.toString(), headers);
         String resp = readResponse(conn, "Gemini");
 
         JSONObject o = new JSONObject(resp);
@@ -174,12 +175,13 @@ public class DirectAiClient {
         body.put("messages", messages);
         body.put("temperature", 0.7);
 
-        HttpURLConnection conn = openPost(url, body.toString());
-        conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+        java.util.Map<String, String> headers = new java.util.HashMap<>();
+        headers.put("Authorization", "Bearer " + apiKey);
         if (openRouter) {
-            conn.setRequestProperty("HTTP-Referer", "https://github.com/gitlololik-blip/Jarvis-Android");
-            conn.setRequestProperty("X-Title", "ASTER Voice Assistant");
+            headers.put("HTTP-Referer", "https://github.com/gitlololik-blip/Jarvis-Android");
+            headers.put("X-Title", "ASTER Voice Assistant");
         }
+        HttpURLConnection conn = openPost(url, body.toString(), headers);
         String resp = readResponse(conn, openRouter ? "OpenRouter" : "Groq");
 
         JSONObject o = new JSONObject(resp);
@@ -193,7 +195,11 @@ public class DirectAiClient {
         return out.isEmpty() ? "Получен пустой ответ." : out;
     }
 
-    private static HttpURLConnection openPost(String urlStr, String jsonBody) throws Exception {
+    private static HttpURLConnection openPost(
+        String urlStr,
+        String jsonBody,
+        java.util.Map<String, String> headers
+    ) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(urlStr).openConnection();
         c.setInstanceFollowRedirects(false);
         c.setUseCaches(false);
@@ -202,6 +208,11 @@ public class DirectAiClient {
         c.setRequestMethod("POST");
         c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         c.setRequestProperty("Connection", "close");
+        if (headers != null) {
+            for (java.util.Map.Entry<String, String> e : headers.entrySet()) {
+                c.setRequestProperty(e.getKey(), e.getValue());
+            }
+        }
         byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
         c.setDoOutput(true);
         c.setFixedLengthStreamingMode(bytes.length);
