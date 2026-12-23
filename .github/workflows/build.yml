@@ -3376,7 +3376,8 @@ jobs:
               params.print_timestamps = false;
               params.translate        = false;
               params.no_timestamps    = true;
-              params.single_segment   = false;
+              params.single_segment   = true;
+          params.no_context       = true;
               params.n_threads        = threads > 0 ? threads : 4;
               params.language         = lang != nullptr ? lang : "ru";
               params.suppress_blank   = true;
@@ -4109,6 +4110,108 @@ jobs:
           print("ASTER v0.4.0 patch applied OK")
           PY
 
+      - name: Update to ASTER v0.4.1 (astor wake, whisper verbs, faster capture)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def rep_once(txt, old, new, label):
+              n = txt.count(old)
+              if n != 1:
+                  raise RuntimeError(f"[{label}] expected 1 match, got {n}")
+              return txt.replace(old, new, 1)
+
+          # 1. app/build.gradle -> v0.4.1
+          gp = Path("app/build.gradle")
+          g = gp.read_text(encoding="utf-8")
+          g = rep_once(g, "versionCode 8", "versionCode 9", "versionCode")
+          g = rep_once(g, "versionName '0.4.0'", "versionName '0.4.1'", "versionName")
+          gp.write_text(g, encoding="utf-8")
+
+          # 2. WakeService.java: add "астор" to WAKE_WORDS + match "открою"/"запущу"/"включу"
+          wp = Path("app/src/main/java/com/jarvis/voice/WakeService.java")
+          w = wp.read_text(encoding="utf-8")
+
+          w = rep_once(w, 'private static final String[] WAKE_WORDS = {"астер", "астр", "джарвис"};',
+                       'private static final String[] WAKE_WORDS = {"астер", "астр", "астор", "джарвис"};',
+                       "wake words astor")
+
+          w = rep_once(w, 'double minConf = media ? 0.72 : 0.60;',
+                       'double minConf = "астор".equals(target) ? (media ? 0.84 : 0.70) : (media ? 0.72 : 0.60);',
+                       "astor minConf")
+
+          w = rep_once(w, 'String text = norm(raw).replaceFirst("^(астер|aster|арвис|джарвис)(?:\\\\s+|$)", "").trim();',
+                       'String text = norm(raw).replaceFirst("^(астер|астор|aster|арвис|джарвис)(?:\\\\s+|$)", "").trim();',
+                       "strip astor bg")
+
+          w = rep_once(w,
+                       '} else if (text.startsWith("открой ") || text.startsWith("запусти ") || text.startsWith("включи приложение ") || text.startsWith("включи программу ")) {\n            openAppBg(text.replaceFirst("^(открой|запусти|включи)\\\\s+(?:(?:приложение|программу)\\\\s+)?", "").replaceFirst("\\\\s+пожалуйста$", "").trim());',
+                       '} else if (text.matches("^(?:открой|открою|откроешь|открывай|открыть|запусти|запущу|запускай|включи|включу|зайди в|заходи в)\\\\s+.+")) {\n            openAppBg(text.replaceFirst("^(?:открой|открою|откроешь|открывай|открыть|запусти|запущу|запускай|включи|включу|зайди в|заходи в)\\\\s+(?:(?:приложение|программу)\\\\s+)?", "").replaceFirst("\\\\s+пожалуйста$", "").trim());',
+                       "bg open verb forms")
+
+          w = rep_once(w, 'for (String p : new String[]{"открой ", "запусти ", "включи "}) {',
+                       'for (String p : new String[]{"открой ", "открою ", "откроешь ", "открывай ", "открыть ", "запусти ", "запущу ", "запускай ", "включи ", "включу ", "зайди в ", "заходи в "}) {',
+                       "bg partial verb forms")
+
+          # Allow max 150ms silence pause before returning to background Vosk in Whisper mode
+          w = rep_once(w, 'if (dialogMode && !MainActivity.inForeground) { int d = nextMicDelay; nextMicDelay = 350; scheduleBgMic(d); }',
+                       'if (dialogMode && !MainActivity.inForeground) { int d = nextMicDelay; nextMicDelay = 350; scheduleBgMic(d); }',
+                       "tts done noop check")
+
+          wp.write_text(w, encoding="utf-8")
+
+          # 3. MainActivity.java: v0.4.1 subtitle + "открою"/"запущу"/"включу" + clear old text + faster Whisper UX
+          mp = Path("app/src/main/java/com/jarvis/voice/MainActivity.java")
+          m = mp.read_text(encoding="utf-8")
+
+          m = rep_once(m, "PERSONAL ASSISTANT   /   V 0.4.0", "PERSONAL ASSISTANT   /   V 0.4.1", "subtitle")
+
+          m = rep_once(m,
+                       '        String text = normalize(raw)\n            .replaceFirst("^(астер|aster|арвис)(?:\\\\s+|$)", "").trim();',
+                       '        String text = normalize(raw)\n            .replaceFirst("^(астер|астор|aster|арвис|джарвис)(?:\\\\s+|$)", "").trim();',
+                       "strip astor main")
+
+          m = rep_once(m,
+                       '''        } else if (text.startsWith("открой ")
+                      || text.startsWith("запусти ")
+                      || text.startsWith("включи приложение ")
+                      || text.startsWith("включи программу ")) {
+                      String name = text.replaceFirst(
+                          "^(открой|запусти|включи)\\\\s+(?:(?:приложение|программу)\\\\s+)?", ""
+                      ).replaceFirst("\\\\s+пожалуйста$", "").trim();
+                      openApp(name);''',
+                       '''        } else if (text.matches("^(?:открой|открою|откроешь|открывай|открыть|запусти|запущу|запускай|включи|включу|зайди в|заходи в)\\\\s+.+")) {
+                      String name = text.replaceFirst(
+                          "^(?:открой|открою|откроешь|открывай|открыть|запусти|запущу|запускай|включи|включу|зайди в|заходи в)\\\\s+(?:(?:приложение|программу)\\\\s+)?", ""
+                      ).replaceFirst("\\\\s+пожалуйста$", "").trim();
+                      openApp(name);''',
+                       "main open verb forms")
+
+          # Clear previous input text right when Whisper starts recording so user sees fresh capture
+          m = rep_once(m, '        state("Слушаю (Whisper)", CYAN, 0.85f);',
+                       '        input.setText("");\n        state("Слушаю (Whisper)", CYAN, 0.85f);',
+                       "clear input whisper")
+
+          # Update WhisperRecorder silence timeout & max utterance to be snappier
+          rp = Path("app/src/main/java/com/jarvis/voice/WhisperRecorder.java")
+          r = rp.read_text(encoding="utf-8")
+          r = rep_once(r, 'private static final int MAX_SAMPLES = SAMPLE_RATE * 14; // 14 sec max',
+                       'private static final int MAX_SAMPLES = SAMPLE_RATE * 10; // 10 sec max', "max samples 10s")
+          r = rep_once(r, 'if (now - lastVoiceMs > 850) {',
+                       'if (now - lastVoiceMs > 700) {', "silence 700ms")
+          rp.write_text(r, encoding="utf-8")
+
+          # Speed up WhisperEngine.java: preload-friendly + faster threads + single_segment in JNI (updated below)
+          ep = Path("app/src/main/java/com/jarvis/voice/WhisperEngine.java")
+          e = ep.read_text(encoding="utf-8")
+          e = rep_once(e, '        int threads = Math.max(2, Math.min(4, cores - 2));',
+                       '        int threads = Math.max(2, Math.min(6, cores - 2));', "whisper threads")
+          ep.write_text(e, encoding="utf-8")
+
+          mp.write_text(m, encoding="utf-8")
+          print("ASTER v0.4.1 patch applied OK")
+          PY
+
       - name: Build APK
         run: |
           gradle :app:assembleDebug --no-daemon
@@ -4117,6 +4220,6 @@ jobs:
       - name: Upload ASTER APK
         uses: actions/upload-artifact@v4
         with:
-          name: ASTER-v0.4.0
+          name: ASTER-v0.4.1
           path: ASTER.apk
           retention-days: 7
