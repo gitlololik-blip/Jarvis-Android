@@ -206,7 +206,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTER  v0.8.1");
+        title.setText("ASTER  v0.9.0");
         title.setTextSize(18);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
@@ -805,6 +805,7 @@ public class MainActivity extends Activity {
         if (request == 21 && grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) listen();
         else if (request == 22 && grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) toggleBackgroundWake();
         else if (request == 23) { if (!WakeService.running) startWakeServiceNow(); }
+        else if (request == 24) toast("Разрешения обновлены");
         else if (request == 21 || request == 22) toast("Разрешите доступ к микрофону");
     }
 
@@ -998,23 +999,7 @@ public class MainActivity extends Activity {
 
         String provider = DirectAiClient.getProvider(this);
         if (!DirectAiClient.PROV_ASTERDROID.equals(provider)) {
-            boolean keepDialog = dialogMode;
-            silence();
-            dialogMode = keepDialog;
-            busy = true;
-            stopRequested = false;
-            cancelSent = false;
-            job = "";
-            final int current = ++generation;
-            state("Думаю (" + DirectAiClient.providerTitle(provider) + ")…", PURPLE, 1f);
-            pool.execute(() -> {
-                try {
-                    String reply = DirectAiClient.ask(this, vault, raw);
-                    finish(current, reply, true);
-                } catch (Exception e) {
-                    finish(current, e.getMessage() == null ? "Ошибка запроса к ИИ." : e.getMessage(), false);
-                }
-            });
+            runAgentUi(raw);
             return;
         }
 
@@ -1307,7 +1292,19 @@ public class MainActivity extends Activity {
             12, accOn ? GREEN : ORANGE
         ), -1, 2);
         add(box, button("Открыть спец. возможности", v -> AsterAccessibilityService.openSettings(this)), -1, 6);
-        add(box, label("Нужно для команд: «выключи экран», «назад», «домой», «листай вниз/вверх», «нажми …», «впиши …», «что на экране», «зайди в … и напиши …»", 11, MUTED), -1, 2);
+        add(box, button("Доступ к контактам и файлам", v -> {
+            java.util.List<String> perms = new java.util.ArrayList<>();
+            perms.add(Manifest.permission.READ_CONTACTS);
+            if (Build.VERSION.SDK_INT >= 33) {
+                perms.add(Manifest.permission.READ_MEDIA_IMAGES);
+                perms.add(Manifest.permission.READ_MEDIA_VIDEO);
+                perms.add(Manifest.permission.READ_MEDIA_AUDIO);
+            } else {
+                perms.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+            }
+            requestPermissions(perms.toArray(new String[0]), 24);
+        }), -1, 6);
+        add(box, label("Нужно для действий агента: экран, нажатия, ввод текста, выключение экрана, поиск файлов и контактов", 11, MUTED), -1, 2);
 
         add(box, label("РАЗБЛОКИРОВКА ЭКРАНА (PIN, эксперимент)", 15, CYAN), -1, 16);
         boolean pinSaved = vault.hasSecret("unlock_pin");

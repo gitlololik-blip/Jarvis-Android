@@ -853,21 +853,7 @@ public class WakeService extends Service {
         }
         String provider = DirectAiClient.getProvider(this);
         if (!DirectAiClient.PROV_ASTERDROID.equals(provider)) {
-            ChatMemory.add(true, prompt);
-            notifyChatUpdated();
-            aiBusy = true;
-            final int cur = ++aiGen;
-            setPanel("Думаю (" + DirectAiClient.providerTitle(provider) + ")…", prompt);
-            pool.execute(() -> {
-                try {
-                    String reply = DirectAiClient.ask(this, vault, prompt);
-                    if (cur != aiGen || !dialogMode) return;
-                    finishAiBg(cur, reply, true);
-                } catch (Exception e) {
-                    if (cur != aiGen) return;
-                    finishAiBg(cur, e.getMessage() == null ? "Ошибка запроса к ИИ." : e.getMessage(), false);
-                }
-            });
+            runAgentBg(prompt);
             return;
         }
         if (prompt.getBytes(StandardCharsets.UTF_8).length > 16384) {
