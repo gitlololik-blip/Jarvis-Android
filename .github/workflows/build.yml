@@ -3094,6 +3094,210 @@ jobs:
           }
           EOF
 
+      - name: Update to ASTER v0.3.3 (streaming app open + wake dbg)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def rep_once(txt, old, new, label):
+              n = txt.count(old)
+              if n != 1:
+                  raise RuntimeError(f"[{label}] expected 1 match, got {n}")
+              return txt.replace(old, new, 1)
+
+          # 1. app/build.gradle -> v0.3.3
+          gp = Path("app/build.gradle")
+          g = gp.read_text(encoding="utf-8")
+          g = rep_once(g, "versionCode 6", "versionCode 7", "versionCode")
+          g = rep_once(g, "versionName '0.3.2'", "versionName '0.3.3'", "versionName")
+          gp.write_text(g, encoding="utf-8")
+
+          # 2. WakeService.java: wake diagnostics + softer astr/aster + streaming partial app launch
+          wp = Path("app/src/main/java/com/jarvis/voice/WakeService.java")
+          w = wp.read_text(encoding="utf-8")
+
+          w = rep_once(w, 'public static volatile String lastSpkInfo = "ещё не проверялся";',
+                       'public static volatile String lastSpkInfo = "ещё не проверялся";\n    public static volatile String lastWakeDbg = "";',
+                       "lastWakeDbg")
+
+          w = rep_once(w, 'private volatile int nextMicDelay = 350;',
+                       'private volatile int nextMicDelay = 350;\n    private volatile String partialLaunchedKey = "";\n    private volatile String partialLaunchedPrefix = "";',
+                       "partial fields")
+
+          # Reset partial tracking when starting a new bg SR utterance
+          w = rep_once(w, 'srListening = true;\n            cur.startListening(intent);',
+                       'partialLaunchedKey = ""; partialLaunchedPrefix = "";\n            srListening = true;\n            cur.startListening(intent);',
+                       "reset partial flags")
+
+          # Trigger instant app launch inside onPartialResults
+          w = rep_once(w,
+                       '''                @Override public void onPartialResults(Bundle b) {
+                              if (!ok()) return;
+                              ArrayList<String> l = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                              if (l != null && !l.isEmpty()) setPanel("Слушаю…", l.get(0));
+                          }''',
+                       '''                @Override public void onPartialResults(Bundle b) {
+                              if (!ok()) return;
+                              ArrayList<String> l = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                              if (l != null && !l.isEmpty()) {
+                                  String p = l.get(0);
+                                  setPanel("Слушаю…", p);
+                                  tryPartialOpenBg(p);
+                              }
+                          }''',
+                       "bg partial hook")
+
+          # Strip already-executed partial prefix inside handleBgCommand
+          w = rep_once(w,
+                       '''        String text = norm(raw).replaceFirst("^(астер|aster|арвис|джарвис)(?:\\\\s+|$)", "").trim();
+                  setPanel("Вы сказали", raw);''',
+                       '''        String text = norm(raw).replaceFirst("^(астер|aster|арвис|джарвис)(?:\\\\s+|$)", "").trim();
+                  setPanel("Вы сказали", raw);
+                  String already = partialLaunchedPrefix;
+                  partialLaunchedPrefix = "";
+                  partialLaunchedKey = "";
+                  if (!already.isEmpty() && text.startsWith(already)) {
+                      String rest = text.substring(already.length()).replaceFirst("^(?:и|а|потом|затем|дальше)\\\\s+", "").trim();
+                      if (rest.isEmpty()) {
+                          nextMicDelay = 700;
+                          speakBg("Открыл, сэр. Что дальше?");
+                          return;
+                      }
+                      text = rest;
+                      raw = rest;
+                  }''',
+                       "handleBgCommand tail")
+
+          # Add twitter/x/etc aliases to openAppBg + extract reusable helper
+          w = rep_once(w,
+                       'aliases.put("хром", "chrome"); aliases.put("chrom", "chrome"); aliases.put("гугл хром", "chrome"); aliases.put("google chrome", "chrome"); aliases.put("браузер", "chrome"); aliases.put("ютубчик", "youtube"); aliases.put("телега", "telegram"); aliases.put("калькулятор", "calculator"); aliases.put("кальк", "calculator");',
+                       'aliases.put("хром", "chrome"); aliases.put("chrom", "chrome"); aliases.put("гугл хром", "chrome"); aliases.put("google chrome", "chrome"); aliases.put("браузер", "chrome"); aliases.put("твиттер", "twitter"); aliases.put("твитер", "twitter"); aliases.put("twitter", "twitter"); aliases.put("икс", "twitter"); aliases.put("ютубчик", "youtube"); aliases.put("телега", "telegram"); aliases.put("калькулятор", "calculator"); aliases.put("кальк", "calculator");',
+                       "bg twitter alias")
+
+          w = rep_once(w,
+                       'known.put("chrome", new String[]{"com.android.chrome"});',
+                       'known.put("chrome", new String[]{"com.android.chrome"});\n        known.put("twitter", new String[]{"com.twitter.android"});',
+                       "bg twitter pkg")
+
+          # Add tryPartialOpenBg right before openFullApp
+          w = rep_once(w, '    private void openFullApp() {',
+                       '''    private void tryPartialOpenBg(String partialRaw) {
+                  if (!partialLaunchedKey.isEmpty()) return;
+                  String text = norm(partialRaw).replaceFirst("^(астер|aster|арвис|джарвис)(?:\\\\s+|$)", "").trim();
+                  String cmd = null;
+                  for (String p : new String[]{"открой ", "запусти ", "включи "}) {
+                      if (text.startsWith(p)) { cmd = p; break; }
+                  }
+                  if (cmd == null) return;
+                  String body = text.substring(cmd.length()).replaceFirst("^(?:приложение|программу)\\\\s+", "").trim();
+                  if (body.isEmpty()) return;
+                  String[] parts = body.split("\\\\s+");
+                  String first = parts[0];
+                  String two = parts.length >= 2 ? parts[0] + " " + parts[1] : "";
+                  String[] knownKeys = new String[]{
+                      "телеграм","телеграмм","телега","тг","вконтакте","вк","ютуб","ютюб","ютубчик",
+                      "ватсап","ватсапп","инстаграм","тикток","хром","chrom","chrome","браузер",
+                      "твиттер","твитер","twitter","икс","калькулятор","кальк","настройки"
+                  };
+                  String hit = null;
+                  if ("гугл хром".equals(two) || "google chrome".equals(two)) hit = two;
+                  else {
+                      for (String k : knownKeys) {
+                          if (k.equals(first)) { hit = first; break; }
+                      }
+                  }
+                  if (hit == null) return;
+                  // Build prefix to strip from final onResults so tail keeps executing
+                  int idx = text.indexOf(hit);
+                  partialLaunchedPrefix = idx >= 0 ? text.substring(0, idx + hit.length()) : cmd + hit;
+                  partialLaunchedKey = hit;
+                  openAppBg(hit, true);
+              }
+
+              private void openFullApp() {''',
+                       "tryPartialOpenBg")
+
+          # Overload openAppBg(name) -> openAppBg(name, boolean silentPartial)
+          w = rep_once(w, '    private void openAppBg(String name) {',
+                       '    private void openAppBg(String name) { openAppBg(name, false); }\n\n    private void openAppBg(String name, boolean silentPartial) {',
+                       "openAppBg overload")
+
+          w = rep_once(w,
+                       '                nextMicDelay = 800;\n                speakBg("Открываю настройки, сэр.");',
+                       '                nextMicDelay = 800;\n                if (silentPartial) setPanel("Открываю настройки…", "Договаривайте команду"); else speakBg("Открываю настройки, сэр.");',
+                       "open settings partial")
+
+          w = rep_once(w,
+                       '            nextMicDelay = 800;\n            speakBg("Открываю, сэр.");',
+                       '            nextMicDelay = 800;\n            if (silentPartial) setPanel("Открываю…", "Договаривайте команду"); else speakBg("Открываю, сэр.");',
+                       "open app partial")
+
+          w = rep_once(w,
+                       'if (m.isEmpty()) { speakBg("Не нашёл приложение " + name + ", сэр."); return; }',
+                       'if (m.isEmpty()) { if (silentPartial) { partialLaunchedKey = ""; partialLaunchedPrefix = ""; } else speakBg("Не нашёл приложение " + name + ", сэр."); return; }',
+                       "open missing partial")
+
+          # Softer wake threshold + diagnostic status update for every finalized Vosk word
+          w = rep_once(w,
+                       '''            boolean hit = false;
+                      for (int i = 0; i < arr.length(); i++) {
+                          JSONObject w = arr.getJSONObject(i);
+                          String word = norm(w.optString("word", ""));
+                          double conf = w.optDouble("conf", 0.0);
+                          double dur = w.optDouble("end", 0.0) - w.optDouble("start", 0.0);
+                          for (String target : WAKE_WORDS) {
+                              double minConf = "астр".equals(target) ? (media ? 0.92 : 0.82) : (media ? 0.90 : 0.80);
+                              double maxDur = "астр".equals(target) ? 1.10 : 1.20;
+                              if (word.equals(target) && conf >= minConf && dur >= 0.22 && dur <= maxDur) {
+                                  hit = true; break;
+                              }
+                          }
+                          if (hit) break;
+                      }
+                      if (!hit) return false;''',
+                       '''            boolean hit = false;
+                      String bestDbg = "";
+                      for (int i = 0; i < arr.length(); i++) {
+                          JSONObject w = arr.getJSONObject(i);
+                          String word = norm(w.optString("word", ""));
+                          double conf = w.optDouble("conf", 0.0);
+                          double dur = w.optDouble("end", 0.0) - w.optDouble("start", 0.0);
+                          if (!word.isEmpty() && !"[unk]".equals(word)) {
+                              bestDbg = String.format(Locale.US, "%s (%.2f, %.2fs)", word, conf, dur);
+                          }
+                          for (String target : WAKE_WORDS) {
+                              double minConf = media ? 0.72 : 0.60;
+                              double maxDur = "астр".equals(target) ? 1.15 : 1.30;
+                              if (word.equals(target) && conf >= minConf && dur >= 0.18 && dur <= maxDur) {
+                                  hit = true; break;
+                              }
+                          }
+                          if (hit) break;
+                      }
+                      if (!bestDbg.isEmpty()) {
+                          lastWakeDbg = bestDbg;
+                          setStatus("Слышал: " + bestDbg + (hit ? " ✓" : ""));
+                      }
+                      if (!hit) return false;''',
+                       "matchesStrictWake dbg")
+
+          wp.write_text(w, encoding="utf-8")
+
+          # 3. MainActivity.java: v0.3.3 label + twitter alias
+          mp = Path("app/src/main/java/com/jarvis/voice/MainActivity.java")
+          m = mp.read_text(encoding="utf-8")
+          m = rep_once(m, "PERSONAL ASSISTANT   /   V 0.3.2", "PERSONAL ASSISTANT   /   V 0.3.3", "main subtitle")
+          m = rep_once(m, 'aliases.put("хром", "chrome");\n        aliases.put("chrom", "chrome");',
+                       'aliases.put("хром", "chrome");\n        aliases.put("chrom", "chrome");\n        aliases.put("твиттер", "twitter");\n        aliases.put("твитер", "twitter");\n        aliases.put("twitter", "twitter");\n        aliases.put("икс", "twitter");',
+                       "main twitter alias")
+          m = rep_once(m, 'knownPackages.put("chrome", new String[]{"com.android.chrome"});',
+                       'knownPackages.put("chrome", new String[]{"com.android.chrome"});\n        knownPackages.put("twitter", new String[]{"com.twitter.android"});',
+                       "main twitter pkg")
+          mp.write_text(m, encoding="utf-8")
+
+          print("ASTER v0.3.3 patch applied OK")
+          PY
+
       - name: Build APK
         run: |
           gradle :app:assembleDebug --no-daemon
@@ -3102,6 +3306,6 @@ jobs:
       - name: Upload ASTER APK
         uses: actions/upload-artifact@v4
         with:
-          name: ASTER-v0.3.2
+          name: ASTER-v0.3.3
           path: ASTER.apk
           retention-days: 7
