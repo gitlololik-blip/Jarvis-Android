@@ -3298,6 +3298,817 @@ jobs:
           print("ASTER v0.3.3 patch applied OK")
           PY
 
+      - name: Build whisper.cpp JNI library (arm64-v8a, 16KB aligned)
+        run: |
+          NDK_VER="27.2.12479018"
+          CMAKE_VER="3.22.1"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VER" "cmake;$CMAKE_VER"
+          NDK_DIR="$ANDROID_HOME/ndk/$NDK_VER"
+          CMAKE_BIN="$ANDROID_HOME/cmake/$CMAKE_VER/bin/cmake"
+
+          rm -rf whisper_src whisper_jni_src whisper_build
+          git clone --depth 1 --branch v1.9.6 https://github.com/ggml-org/whisper.cpp.git whisper_src
+          mkdir -p whisper_jni_src app/src/main/jniLibs/arm64-v8a
+
+          cat > whisper_jni_src/whisper_jni.cpp <<'EOF'
+          #include <jni.h>
+          #include <string>
+          #include <vector>
+          #include <cstring>
+          #include <android/log.h>
+          #include "whisper.h"
+
+          #define TAG "AsterWhisperJNI"
+
+          extern "C" {
+
+          JNIEXPORT jlong JNICALL
+          Java_com_jarvis_voice_WhisperEngine_nativeInit(
+              JNIEnv *env,
+              jclass /*clazz*/,
+              jstring modelPath
+          ) {
+              if (modelPath == nullptr) return 0;
+              const char *path = env->GetStringUTFChars(modelPath, nullptr);
+              if (path == nullptr) return 0;
+
+              whisper_context_params cparams = whisper_context_default_params();
+              cparams.use_gpu = false;
+              whisper_context *ctx = whisper_init_from_file_with_params(path, cparams);
+              env->ReleaseStringUTFChars(modelPath, path);
+
+              if (ctx == nullptr) {
+                  __android_log_print(ANDROID_LOG_ERROR, TAG, "Failed to init whisper context");
+                  return 0;
+              }
+              return reinterpret_cast<jlong>(ctx);
+          }
+
+          JNIEXPORT jstring JNICALL
+          Java_com_jarvis_voice_WhisperEngine_nativeTranscribe(
+              JNIEnv *env,
+              jclass /*clazz*/,
+              jlong ctxPtr,
+              jshortArray pcmArray,
+              jint length,
+              jint threads,
+              jstring langStr
+          ) {
+              if (ctxPtr == 0 || pcmArray == nullptr || length <= 0) {
+                  return env->NewStringUTF("");
+              }
+              whisper_context *ctx = reinterpret_cast<whisper_context *>(ctxPtr);
+
+              std::vector<jshort> pcm16(static_cast<size_t>(length));
+              env->GetShortArrayRegion(pcmArray, 0, length, pcm16.data());
+
+              std::vector<float> pcmf32(static_cast<size_t>(length));
+              for (int i = 0; i < length; ++i) {
+                  pcmf32[i] = static_cast<float>(pcm16[i]) / 32768.0f;
+              }
+
+              const char *lang = langStr != nullptr ? env->GetStringUTFChars(langStr, nullptr) : "ru";
+
+              whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+              params.print_progress   = false;
+              params.print_special    = false;
+              params.print_realtime   = false;
+              params.print_timestamps = false;
+              params.translate        = false;
+              params.no_timestamps    = true;
+              params.single_segment   = false;
+              params.n_threads        = threads > 0 ? threads : 4;
+              params.language         = lang != nullptr ? lang : "ru";
+              params.suppress_blank   = true;
+              params.suppress_nst     = true;
+              params.temperature      = 0.0f;
+
+              int rc = whisper_full(ctx, params, pcmf32.data(), static_cast<int>(pcmf32.size()));
+              if (langStr != nullptr && lang != nullptr) {
+                  env->ReleaseStringUTFChars(langStr, lang);
+              }
+
+              if (rc != 0) {
+                  __android_log_print(ANDROID_LOG_ERROR, TAG, "whisper_full failed: %d", rc);
+                  return env->NewStringUTF("");
+              }
+
+              std::string out;
+              int n_segments = whisper_full_n_segments(ctx);
+              for (int i = 0; i < n_segments; ++i) {
+                  const char *seg = whisper_full_get_segment_text(ctx, i);
+                  if (seg != nullptr) {
+                      out += seg;
+                  }
+              }
+              return env->NewStringUTF(out.c_str());
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_jarvis_voice_WhisperEngine_nativeFree(
+              JNIEnv * /*env*/,
+              jclass /*clazz*/,
+              jlong ctxPtr
+          ) {
+              if (ctxPtr != 0) {
+                  whisper_context *ctx = reinterpret_cast<whisper_context *>(ctxPtr);
+                  whisper_free(ctx);
+              }
+          }
+
+          } // extern "C"
+          EOF
+
+          cat > whisper_jni_src/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(aster_whisper_jni LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_C_STANDARD 11)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+          set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+          set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+          set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+          set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+          set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+          set(GGML_METAL OFF CACHE BOOL "" FORCE)
+          set(GGML_BLAS OFF CACHE BOOL "" FORCE)
+          set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+
+          add_subdirectory(${WHISPER_SRC} ${CMAKE_BINARY_DIR}/whisper_build)
+
+          add_library(whisper_jni SHARED whisper_jni.cpp)
+          target_include_directories(whisper_jni PRIVATE
+              ${WHISPER_SRC}/include
+              ${WHISPER_SRC}/ggml/include
+          )
+          find_library(LOG_LIB log)
+          target_link_libraries(whisper_jni PRIVATE whisper ${LOG_LIB} android)
+          target_link_options(whisper_jni PRIVATE "-Wl,-z,max-page-size=16384")
+          EOF
+
+          "$CMAKE_BIN" -S whisper_jni_src -B whisper_build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWHISPER_SRC="$PWD/whisper_src"
+
+          "$CMAKE_BIN" --build whisper_build --target whisper_jni -j"$(nproc)"
+          cp whisper_build/libwhisper_jni.so app/src/main/jniLibs/arm64-v8a/libwhisper_jni.so
+
+          READELF="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$READELF" -l app/src/main/jniLibs/arm64-v8a/libwhisper_jni.so | grep -E "LOAD|Align" | head -n 12
+          ls -lh app/src/main/jniLibs/arm64-v8a/libwhisper_jni.so
+
+      - name: Update to ASTER v0.4.0 (Whisper offline STT)
+        run: |
+          cat > app/src/main/java/com/jarvis/voice/WhisperEngine.java <<'EOF'
+          package com.jarvis.voice;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import java.io.BufferedInputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.Locale;
+
+          public class WhisperEngine {
+              public static final String MODEL_NAME = "ggml-base-q5_1.bin";
+              public static final String MODEL_URL =
+                  "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin";
+              private static final long MIN_MODEL_BYTES = 50L * 1024L * 1024L;
+
+              public interface ProgressListener {
+                  void onProgress(int percent, String status);
+                  void onDone(boolean ok, String message);
+              }
+
+              public static volatile boolean nativeLoaded = false;
+              public static volatile String loadError = "";
+              private static volatile long ctxPtr = 0L;
+              private static final Object LOCK = new Object();
+
+              static {
+                  try {
+                      System.loadLibrary("whisper_jni");
+                      nativeLoaded = true;
+                  } catch (Throwable t) {
+                      nativeLoaded = false;
+                      loadError = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                  }
+              }
+
+              private static native long nativeInit(String modelPath);
+              private static native String nativeTranscribe(long ctx, short[] pcm, int length, int threads, String lang);
+              private static native void nativeFree(long ctx);
+
+              public static File modelFile(Context c) {
+                  return new File(new File(c.getFilesDir(), "whisper"), MODEL_NAME);
+              }
+
+              public static boolean isModelReady(Context c) {
+                  File f = modelFile(c);
+                  return f.exists() && f.length() >= MIN_MODEL_BYTES;
+              }
+
+              public static boolean useWhisper(Context c) {
+                  SharedPreferences p = c.getSharedPreferences("settings", Context.MODE_PRIVATE);
+                  String mode = p.getString("stt_engine", "whisper");
+                  return "whisper".equals(mode) && nativeLoaded && isModelReady(c);
+              }
+
+              public static String statusText(Context c) {
+                  if (!nativeLoaded) return "Движок Whisper не загружен" + (loadError.isEmpty() ? "" : ": " + loadError);
+                  SharedPreferences p = c.getSharedPreferences("settings", Context.MODE_PRIVATE);
+                  String mode = p.getString("stt_engine", "whisper");
+                  boolean ready = isModelReady(c);
+                  if (!ready) return "Модель base (~60 МБ) не скачана • работает системный";
+                  long mb = modelFile(c).length() / (1024L * 1024L);
+                  return "Модель base (" + mb + " МБ) готова • режим: " + ("whisper".equals(mode) ? "Whisper" : "Системный");
+              }
+
+              public static void ensureLoaded(Context c) throws Exception {
+                  if (!nativeLoaded) throw new IllegalStateException("libwhisper_jni.so не загружена");
+                  if (!isModelReady(c)) throw new IllegalStateException("Модель Whisper не скачана");
+                  synchronized (LOCK) {
+                      if (ctxPtr != 0L) return;
+                      long h = nativeInit(modelFile(c).getAbsolutePath());
+                      if (h == 0L) throw new IllegalStateException("Не удалось загрузить модель Whisper");
+                      ctxPtr = h;
+                  }
+              }
+
+              public static String transcribe(Context c, short[] pcm, int length) throws Exception {
+                  if (pcm == null || length < 1600) return "";
+                  ensureLoaded(c);
+                  int cores = Runtime.getRuntime().availableProcessors();
+                  int threads = Math.max(2, Math.min(4, cores - 2));
+                  String raw;
+                  synchronized (LOCK) {
+                      if (ctxPtr == 0L) throw new IllegalStateException("Whisper не инициализирован");
+                      raw = nativeTranscribe(ctxPtr, pcm, length, threads, "ru");
+                  }
+                  return cleanText(raw);
+              }
+
+              public static void release() {
+                  synchronized (LOCK) {
+                      if (ctxPtr != 0L) {
+                          try { nativeFree(ctxPtr); } catch (Throwable ignored) {}
+                          ctxPtr = 0L;
+                      }
+                  }
+              }
+
+              public static void deleteModel(Context c) {
+                  release();
+                  File f = modelFile(c);
+                  if (f.exists()) f.delete();
+                  File part = new File(f.getParentFile(), MODEL_NAME + ".part");
+                  if (part.exists()) part.delete();
+              }
+
+              public static String cleanText(String s) {
+                  if (s == null) return "";
+                  String t = s.replaceAll("\\[[^\\]]*\\]", " ")
+                              .replaceAll("\\([^\\)]*\\)", " ")
+                              .replaceAll("\\*[^\\*]*\\*", " ")
+                              .replaceAll("\\s+", " ")
+                              .trim();
+                  String low = t.toLowerCase(new Locale("ru", "RU"));
+                  if (low.isEmpty()
+                      || low.equals("музыка")
+                      || low.equals("тишина")
+                      || low.equals("аплодисменты")
+                      || low.equals("смех")
+                      || low.contains("редактор субтитров")
+                      || low.contains("субтитры")
+                      || low.contains("продолжение следует")
+                      || low.contains("спасибо за просмотр")
+                      || low.contains("подписывайтесь")) {
+                      return "";
+                  }
+                  return t;
+              }
+
+              public static void downloadModel(Context c, ProgressListener listener) {
+                  File dir = new File(c.getFilesDir(), "whisper");
+                  if (!dir.exists() && !dir.mkdirs()) {
+                      listener.onDone(false, "Не удалось создать папку для модели");
+                      return;
+                  }
+                  File target = new File(dir, MODEL_NAME);
+                  File part = new File(dir, MODEL_NAME + ".part");
+                  HttpURLConnection conn = null;
+                  try {
+                      String urlStr = MODEL_URL;
+                      for (int hop = 0; hop < 6; hop++) {
+                          conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                          conn.setInstanceFollowRedirects(false);
+                          conn.setConnectTimeout(15000);
+                          conn.setReadTimeout(30000);
+                          conn.setRequestProperty("User-Agent", "ASTER-Android/0.4");
+                          int code = conn.getResponseCode();
+                          if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                              String loc = conn.getHeaderField("Location");
+                              conn.disconnect();
+                              if (loc == null || loc.isEmpty()) throw new Exception("Пустой редирект");
+                              urlStr = loc;
+                              continue;
+                          }
+                          if (code != 200) throw new Exception("HTTP " + code);
+                          break;
+                      }
+                      if (conn == null) throw new Exception("Нет ответа от сервера");
+                      long total = conn.getContentLengthLong();
+                      long done = 0;
+                      int lastPct = -1;
+                      try (InputStream in = new BufferedInputStream(conn.getInputStream(), 32768);
+                           FileOutputStream out = new FileOutputStream(part)) {
+                          byte[] buf = new byte[32768];
+                          int n;
+                          while ((n = in.read(buf)) != -1) {
+                              out.write(buf, 0, n);
+                              done += n;
+                              if (total > 0) {
+                                  int pct = (int) Math.min(99, (done * 100L) / total);
+                                  if (pct != lastPct) {
+                                      lastPct = pct;
+                                      listener.onProgress(pct, String.format(Locale.US, "Скачиваю: %d%% (%.1f / %.1f МБ)",
+                                          pct, done / 1048576.0, total / 1048576.0));
+                                  }
+                              } else if (lastPct < 0) {
+                                  lastPct = 0;
+                                  listener.onProgress(0, String.format(Locale.US, "Скачано: %.1f МБ", done / 1048576.0));
+                              }
+                          }
+                      }
+                      if (part.length() < MIN_MODEL_BYTES) {
+                          part.delete();
+                          throw new Exception("Файл скачался не полностью");
+                      }
+                      if (target.exists()) target.delete();
+                      if (!part.renameTo(target)) throw new Exception("Не удалось сохранить модель");
+                      c.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                          .edit().putString("stt_engine", "whisper").apply();
+                      listener.onProgress(100, "Готово!");
+                      listener.onDone(true, "Модель Whisper base скачана и включена");
+                  } catch (Throwable t) {
+                      if (part.exists()) part.delete();
+                      listener.onDone(false, "Ошибка загрузки: " + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+                  } finally {
+                      if (conn != null) conn.disconnect();
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/jarvis/voice/WhisperRecorder.java <<'EOF'
+          package com.jarvis.voice;
+
+          import android.media.AudioFormat;
+          import android.media.AudioRecord;
+          import android.media.MediaRecorder;
+          import android.os.SystemClock;
+          import java.util.concurrent.atomic.AtomicBoolean;
+
+          public class WhisperRecorder {
+              public static final int SAMPLE_RATE = 16000;
+              private static final int MAX_SAMPLES = SAMPLE_RATE * 14; // 14 sec max
+              private static final int CHUNK = 1600; // 100 ms
+
+              public interface Callback {
+                  void onRms(float rms);
+                  void onSpeechStart();
+              }
+
+              public static class Result {
+                  public final short[] pcm;
+                  public final int length;
+                  public final boolean heardSpeech;
+                  public Result(short[] pcm, int length, boolean heardSpeech) {
+                      this.pcm = pcm;
+                      this.length = length;
+                      this.heardSpeech = heardSpeech;
+                  }
+              }
+
+              public static Result capture(AtomicBoolean cancelled, Callback cb) {
+                  int minBuf = AudioRecord.getMinBufferSize(
+                      SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                  );
+                  int bufSize = Math.max(8192, minBuf * 2);
+                  AudioRecord rec = null;
+                  try {
+                      for (int src : new int[]{MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC}) {
+                          try {
+                              AudioRecord candidate = new AudioRecord(
+                                  src, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
+                                  AudioFormat.ENCODING_PCM_16BIT, bufSize
+                              );
+                              if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                                  candidate.startRecording();
+                                  if (candidate.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                                      rec = candidate;
+                                      break;
+                                  }
+                              }
+                              candidate.release();
+                          } catch (Exception ignored) {}
+                      }
+                      if (rec == null) return new Result(null, 0, false);
+
+                      short[] out = new short[MAX_SAMPLES];
+                      short[] buf = new short[CHUNK];
+                      int pos = 0;
+
+                      long startMs = SystemClock.uptimeMillis();
+                      long lastVoiceMs = startMs;
+                      boolean speaking = false;
+
+                      double noiseSum = 0.0;
+                      int noiseCount = 0;
+                      double threshold = 450.0;
+
+                      while (!cancelled.get() && pos + CHUNK <= MAX_SAMPLES) {
+                          int n = rec.read(buf, 0, buf.length);
+                          if (n <= 0) {
+                              if (n < 0) break;
+                              continue;
+                          }
+                          double sumSq = 0.0;
+                          for (int i = 0; i < n; i++) {
+                              double v = buf[i];
+                              sumSq += v * v;
+                          }
+                          double rms = Math.sqrt(sumSq / n);
+                          if (cb != null) cb.onRms((float) (rms / 600.0));
+
+                          long now = SystemClock.uptimeMillis();
+
+                          // First 250ms: estimate ambient noise floor
+                          if (!speaking && now - startMs < 250) {
+                              noiseSum += rms;
+                              noiseCount++;
+                              double floor = noiseSum / noiseCount;
+                              threshold = Math.max(320.0, Math.min(1800.0, floor * 2.4 + 140.0));
+                          }
+
+                          // Keep a short pre-roll before speech starts
+                          if (!speaking) {
+                              if (rms >= threshold) {
+                                  speaking = true;
+                                  lastVoiceMs = now;
+                                  if (cb != null) cb.onSpeechStart();
+                                  System.arraycopy(buf, 0, out, pos, n);
+                                  pos += n;
+                              } else {
+                                  // Rolling 400ms pre-roll inside out[0..6400)
+                                  int keep = Math.min(pos + n, SAMPLE_RATE / 2);
+                                  if (pos + n <= keep) {
+                                      System.arraycopy(buf, 0, out, pos, n);
+                                      pos += n;
+                                  } else {
+                                      int shift = pos + n - keep;
+                                      if (shift < pos) System.arraycopy(out, shift, out, 0, pos - shift);
+                                      int dst = Math.max(0, pos - shift);
+                                      System.arraycopy(buf, 0, out, dst, n);
+                                      pos = dst + n;
+                                  }
+                                  if (now - startMs > 5500) {
+                                      return new Result(null, 0, false);
+                                  }
+                              }
+                          } else {
+                              System.arraycopy(buf, 0, out, pos, n);
+                              pos += n;
+                              if (rms >= threshold * 0.78) {
+                                  lastVoiceMs = now;
+                              }
+                              if (now - lastVoiceMs > 850) {
+                                  break;
+                              }
+                          }
+                      }
+
+                      if (cancelled.get() || !speaking || pos < SAMPLE_RATE / 3) {
+                          return new Result(null, 0, false);
+                      }
+                      return new Result(out, pos, true);
+                  } finally {
+                      if (rec != null) {
+                          try {
+                              if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) rec.stop();
+                          } catch (Exception ignored) {}
+                          try { rec.release(); } catch (Exception ignored) {}
+                      }
+                  }
+              }
+          }
+          EOF
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def rep_once(txt, old, new, label):
+              n = txt.count(old)
+              if n != 1:
+                  raise RuntimeError(f"[{label}] expected 1 match, got {n}")
+              return txt.replace(old, new, 1)
+
+          # 1. app/build.gradle -> v0.4.0
+          gp = Path("app/build.gradle")
+          g = gp.read_text(encoding="utf-8")
+          g = rep_once(g, "versionCode 7", "versionCode 8", "versionCode")
+          g = rep_once(g, "versionName '0.3.3'", "versionName '0.4.0'", "versionName")
+          gp.write_text(g, encoding="utf-8")
+
+          # 2. WakeService.java: use Whisper when ready, otherwise fallback to SpeechRecognizer
+          wp = Path("app/src/main/java/com/jarvis/voice/WakeService.java")
+          w = wp.read_text(encoding="utf-8")
+
+          w = rep_once(w, 'private volatile int nextMicDelay = 350;',
+                       'private volatile int nextMicDelay = 350;\n    private volatile AtomicBoolean bgWhisperCancel = new AtomicBoolean(false);',
+                       "bgWhisperCancel")
+
+          w = rep_once(w, '        boolean was = srListening;\n        srListening = false;',
+                       '        bgWhisperCancel.set(true);\n        boolean was = srListening;\n        srListening = false;',
+                       "cancel whisper on endOverlayDialog")
+
+          w = rep_once(w,
+                       '    private void scheduleBgMic(long delay) {\n        final int session = ++srSession;\n        srPending = true;\n        setPanel(srRetries == 0 ? "Слушаю, сэр" : "Повторяю микрофон…", "Говорите команду…");',
+                       '    private void scheduleBgMic(long delay) {\n        final int session = ++srSession;\n        srPending = true;\n        boolean useW = WhisperEngine.useWhisper(this);\n        setPanel(useW ? "Слушаю (Whisper)" : (srRetries == 0 ? "Слушаю, сэр" : "Повторяю микрофон…"), "Говорите команду…");',
+                       "scheduleBgMic label")
+
+          w = rep_once(w, '    private void startBgSr(final int session) {\n        if (session != srSession || srListening || !dialogMode || stopping.get()) return;',
+                       '''    private void startBgSr(final int session) {
+                  if (session != srSession || srListening || !dialogMode || stopping.get()) return;
+                  if (WhisperEngine.useWhisper(this)) {
+                      startBgWhisper(session);
+                      return;
+                  }''',
+                       "startBgSr whisper dispatch")
+
+          w = rep_once(w, '    private void onBgSrError(int session, int err) {',
+                       '''    private void startBgWhisper(final int session) {
+                  final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+                  bgWhisperCancel = cancelFlag;
+                  srListening = true;
+                  setPanel("Слушаю (Whisper)…", "Говорите команду…");
+                  pool.execute(() -> {
+                      try {
+                          WhisperRecorder.Result rec = WhisperRecorder.capture(cancelFlag, new WhisperRecorder.Callback() {
+                              @Override public void onRms(float rms) {}
+                              @Override public void onSpeechStart() {
+                                  if (!cancelFlag.get() && session == srSession && dialogMode) {
+                                      setPanel("Слушаю речь (Whisper)…", "");
+                                  }
+                              }
+                          });
+                          if (cancelFlag.get() || session != srSession || !dialogMode || stopping.get()) {
+                              srListening = false;
+                              return;
+                          }
+                          if (!rec.heardSpeech || rec.pcm == null) {
+                              srListening = false;
+                              mainHandler.post(() -> {
+                                  if (session != srSession || !dialogMode || stopping.get()) return;
+                                  if (silentRetries < 2) { silentRetries++; scheduleBgMic(500); }
+                                  else endOverlayDialogInternal(true);
+                              });
+                              return;
+                          }
+                          setPanel("Распознаю (Whisper)…", "Обработка на телефоне…");
+                          String text = WhisperEngine.transcribe(this, rec.pcm, rec.length);
+                          if (cancelFlag.get() || session != srSession || !dialogMode || stopping.get()) {
+                              srListening = false;
+                              return;
+                          }
+                          srListening = false; srPending = false; srSession++; srRetries = 0; silentRetries = 0;
+                          final String finalText = text == null ? "" : text.trim();
+                          mainHandler.post(() -> {
+                              if (finalText.isEmpty()) {
+                                  if (dialogMode && !stopping.get()) scheduleBgMic(450);
+                              } else {
+                                  handleBgCommand(finalText);
+                              }
+                          });
+                      } catch (Throwable t) {
+                          srListening = false;
+                          mainHandler.post(() -> {
+                              if (session == srSession && dialogMode && !stopping.get()) {
+                                  showPanelError("Whisper: " + (t.getMessage() == null ? "ошибка" : t.getMessage()));
+                              }
+                          });
+                      }
+                  });
+              }
+
+              private void onBgSrError(int session, int err) {''',
+                       "startBgWhisper")
+
+          wp.write_text(w, encoding="utf-8")
+
+          # 3. MainActivity.java: v0.4.0 subtitle + Whisper recording + Settings UI
+          mp = Path("app/src/main/java/com/jarvis/voice/MainActivity.java")
+          m = mp.read_text(encoding="utf-8")
+
+          m = rep_once(m, "PERSONAL ASSISTANT   /   V 0.3.3", "PERSONAL ASSISTANT   /   V 0.4.0", "subtitle")
+
+          m = rep_once(m, 'private volatile int generation;\n    private int speechId;',
+                       'private volatile int generation;\n    private int speechId;\n    private volatile java.util.concurrent.atomic.AtomicBoolean whisperCancel = new java.util.concurrent.atomic.AtomicBoolean(false);',
+                       "whisperCancel field")
+
+          m = rep_once(m, '        boolean wasListening = listening;\n        listening = false;',
+                       '        whisperCancel.set(true);\n        boolean wasListening = listening;\n        listening = false;',
+                       "cancel whisper on cancelMic")
+
+          m = rep_once(m,
+                       '        if (!SpeechRecognizer.isRecognitionAvailable(this)) {\n            state("Распознавание недоступно", RED, 0.2f);\n            answer.setText("Проверьте системную службу распознавания речи.");\n            return;\n        }',
+                       '        if (!WhisperEngine.useWhisper(this) && !SpeechRecognizer.isRecognitionAvailable(this)) {\n            state("Распознавание недоступно", RED, 0.2f);\n            answer.setText("Проверьте системную службу распознавания речи или скачайте Whisper в настройках.");\n            return;\n        }',
+                       "listen check whisper")
+
+          m = rep_once(m, '    private void startMic(final int session) {\n        if (session != micSession || listening || destroyed) return;\n\n        WakeService.pauseMic();',
+                       '''    private void startMic(final int session) {
+                  if (session != micSession || listening || destroyed) return;
+
+                  WakeService.pauseMic();
+
+                  if (WhisperEngine.useWhisper(this)) {
+                      startWhisperMic(session);
+                      return;
+                  }''',
+                       "startMic whisper dispatch")
+
+          m = rep_once(m, '    private void microphoneError(int session, int error) {',
+                       '''    private void startWhisperMic(final int session) {
+                  final java.util.concurrent.atomic.AtomicBoolean cancelFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
+                  whisperCancel = cancelFlag;
+                  listening = true;
+                  state("Слушаю (Whisper)", CYAN, 0.85f);
+                  pool.execute(() -> {
+                      try {
+                          WhisperRecorder.Result rec = WhisperRecorder.capture(cancelFlag, new WhisperRecorder.Callback() {
+                              @Override public void onRms(float rms) {
+                                  ui(() -> {
+                                      if (session == micSession && listening && !cancelFlag.get()) {
+                                          core.state(CYAN, Math.max(0.25f, Math.min(1.5f, rms)));
+                                      }
+                                  });
+                              }
+                              @Override public void onSpeechStart() {
+                                  ui(() -> {
+                                      if (session == micSession && listening && !cancelFlag.get()) {
+                                          state("Слушаю речь", CYAN, 1.1f);
+                                      }
+                                  });
+                              }
+                          });
+                          if (cancelFlag.get() || session != micSession || destroyed) {
+                              return;
+                          }
+                          if (!rec.heardSpeech || rec.pcm == null) {
+                              ui(() -> {
+                                  if (session != micSession || destroyed) return;
+                                  listening = false;
+                                  micPending = false;
+                                  micSession++;
+                                  if (dialogMode && micActive && !busy) {
+                                      if (dialogSilentRetries < 2) { dialogSilentRetries++; scheduleMic(600); return; }
+                                      dialogMode = false;
+                                      dialogSilentRetries = 0;
+                                      state("Ожидаю команды", CYAN, 0.2f);
+                                      answer.setText("Не услышал продолжения. Диалог на паузе.");
+                                      resumeWakeLater();
+                                  } else {
+                                      state("Повторите команду", ORANGE, 0.2f);
+                                      answer.setText("Я не услышал команду, сэр.");
+                                      resumeWakeLater();
+                                  }
+                              });
+                              return;
+                          }
+                          ui(() -> {
+                              if (session == micSession && !destroyed) state("Распознаю (Whisper)…", PURPLE, 0.8f);
+                          });
+                          String text = WhisperEngine.transcribe(this, rec.pcm, rec.length);
+                          if (cancelFlag.get() || session != micSession || destroyed) return;
+                          final String finalText = text == null ? "" : text.trim();
+                          ui(() -> {
+                              if (session != micSession || destroyed) return;
+                              listening = false;
+                              micPending = false;
+                              micSession++;
+                              micRetries = 0;
+                              dialogSilentRetries = 0;
+                              if (finalText.isEmpty()) {
+                                  state("Повторите команду", ORANGE, 0.2f);
+                                  answer.setText("Не расслышал вас, сэр.");
+                                  if (dialogMode && micActive) scheduleMic(550);
+                                  else resumeWakeLater();
+                                  return;
+                              }
+                              input.setText(finalText);
+                              process();
+                          });
+                      } catch (Throwable t) {
+                          ui(() -> {
+                              if (session != micSession || destroyed) return;
+                              listening = false;
+                              micPending = false;
+                              micSession++;
+                              dialogMode = false;
+                              state("Ошибка Whisper", RED, 0.2f);
+                              answer.setText("Ошибка Whisper: " + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+                              resumeWakeLater();
+                          });
+                      }
+                  });
+              }
+
+              private void microphoneError(int session, int error) {''',
+                       "startWhisperMic")
+
+          # Add Whisper section in Settings right before "МОЙ ГОЛОС (Vosk SPK)"
+          m = rep_once(m, '        add(box, label("МОЙ ГОЛОС (Vosk SPK)", 15, CYAN), -1, 18);',
+                       '''        add(box, label("WHISPER (OpenAI • офлайн)", 15, CYAN), -1, 18);
+                  TextView wStatus = label(WhisperEngine.statusText(this), 12, MUTED);
+                  add(box, wStatus, -1, 2);
+                  Button wModeBtn = button(
+                      "whisper".equals(prefs.getString("stt_engine", "whisper")) ? "Движок речи: Whisper" : "Движок речи: Системный",
+                      null
+                  );
+                  wModeBtn.setOnClickListener(v -> {
+                      String cur = prefs.getString("stt_engine", "whisper");
+                      String next = "whisper".equals(cur) ? "system" : "whisper";
+                      if ("whisper".equals(next) && !WhisperEngine.isModelReady(this)) {
+                          toast("Сначала скачайте модель Whisper base");
+                          return;
+                      }
+                      prefs.edit().putString("stt_engine", next).apply();
+                      wModeBtn.setText("whisper".equals(next) ? "Движок речи: Whisper" : "Движок речи: Системный");
+                      wStatus.setText(WhisperEngine.statusText(this));
+                  });
+                  add(box, wModeBtn, -1, 6);
+                  add(box, button("Скачать Whisper base (~60 МБ)", v -> downloadWhisperUi(wStatus, wModeBtn)), -1, 6);
+                  add(box, button("Удалить модель Whisper", v -> {
+                      WhisperEngine.deleteModel(this);
+                      prefs.edit().putString("stt_engine", "system").apply();
+                      wModeBtn.setText("Движок речи: Системный");
+                      wStatus.setText(WhisperEngine.statusText(this));
+                      toast("Модель Whisper удалена");
+                  }), -1, 6);
+
+                  add(box, label("МОЙ ГОЛОС (Vosk SPK)", 15, CYAN), -1, 18);''',
+                       "settings whisper UI")
+
+          m = rep_once(m, '    private void openBatterySettings() {',
+                       '''    private void downloadWhisperUi(TextView wStatus, Button wModeBtn) {
+                  if (!WhisperEngine.nativeLoaded) {
+                      toast("Движок Whisper не встроен в эту сборку");
+                      return;
+                  }
+                  AlertDialog prog = new AlertDialog.Builder(this)
+                      .setTitle("Загрузка Whisper base")
+                      .setMessage("Подключаюсь к HuggingFace (~60 МБ)…")
+                      .setCancelable(false)
+                      .show();
+                  pool.execute(() -> WhisperEngine.downloadModel(this, new WhisperEngine.ProgressListener() {
+                      @Override public void onProgress(int pct, String status) {
+                          ui(() -> prog.setMessage(status));
+                      }
+                      @Override public void onDone(boolean ok, String message) {
+                          ui(() -> {
+                              prog.dismiss();
+                              wStatus.setText(WhisperEngine.statusText(MainActivity.this));
+                              if (ok) {
+                                  wModeBtn.setText("Движок речи: Whisper");
+                              }
+                              toast(message);
+                          });
+                      }
+                  }));
+              }
+
+              private void openBatterySettings() {''',
+                       "downloadWhisperUi")
+
+          # Release Whisper native context in onDestroy
+          m = rep_once(m, '        pool.shutdownNow();\n        super.onDestroy();',
+                       '        whisperCancel.set(true);\n        pool.shutdownNow();\n        super.onDestroy();',
+                       "onDestroy whisperCancel")
+
+          mp.write_text(m, encoding="utf-8")
+          print("ASTER v0.4.0 patch applied OK")
+          PY
+
       - name: Build APK
         run: |
           gradle :app:assembleDebug --no-daemon
@@ -3306,6 +4117,6 @@ jobs:
       - name: Upload ASTER APK
         uses: actions/upload-artifact@v4
         with:
-          name: ASTER-v0.3.3
+          name: ASTER-v0.4.0
           path: ASTER.apk
           retention-days: 7
