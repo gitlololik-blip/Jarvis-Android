@@ -93,6 +93,68 @@ public class DirectAiClient {
         throw new IOException("Неизвестный провайдер: " + provider);
     }
 
+    public static String askWithSystem(
+        Context c,
+        Vault vault,
+        String systemPrompt,
+        String userPrompt
+    ) throws Exception {
+        String provider = getProvider(c);
+        if (PROV_ASTERDROID.equals(provider)) {
+            throw new IOException("Для пошагового управления выберите Gemini, Groq или OpenRouter в ⚙ Настройках.");
+        }
+        String apiKey = vault.readSecret(secretKeyName(provider)).trim();
+        if (apiKey.isEmpty()) {
+            throw new IOException("Не задан API-ключ для " + providerTitle(provider) + ".");
+        }
+        String model = getModel(c, provider);
+        if (PROV_GEMINI.equals(provider)) {
+            String safeModel = model.replaceAll("[^A-Za-z0-9._-]", "");
+            String url = "https://generativelanguage.googleapis.com/v1beta/models/" + safeModel + ":generateContent";
+            JSONObject body = new JSONObject();
+            body.put("system_instruction", new JSONObject()
+                .put("parts", new JSONArray().put(new JSONObject().put("text", systemPrompt))));
+            body.put("contents", new JSONArray().put(new JSONObject()
+                .put("role", "user")
+                .put("parts", new JSONArray().put(new JSONObject().put("text", userPrompt)))));
+            java.util.Map<String, String> headers = new java.util.HashMap<>();
+            headers.put("x-goog-api-key", apiKey);
+            String resp = readResponse(openPost(url, body.toString(), headers), "Gemini");
+            JSONObject o = new JSONObject(resp);
+            JSONArray cands = o.optJSONArray("candidates");
+            if (cands == null || cands.length() == 0) throw new IOException("Пустой ответ Gemini.");
+            JSONArray parts = cands.getJSONObject(0).optJSONObject("content").optJSONArray("parts");
+            StringBuilder sb = new StringBuilder();
+            if (parts != null) {
+                for (int i = 0; i < parts.length(); i++) {
+                    sb.append(parts.getJSONObject(i).optString("text", ""));
+                }
+            }
+            return sb.toString().trim();
+        }
+        String url = PROV_OPENROUTER.equals(provider)
+            ? "https://openrouter.ai/api/v1/chat/completions"
+            : "https://api.groq.com/openai/v1/chat/completions";
+        JSONArray messages = new JSONArray();
+        messages.put(new JSONObject().put("role", "system").put("content", systemPrompt));
+        messages.put(new JSONObject().put("role", "user").put("content", userPrompt));
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        body.put("messages", messages);
+        body.put("temperature", 0.2);
+        java.util.Map<String, String> headers = new java.util.HashMap<>();
+        headers.put("Authorization", "Bearer " + apiKey);
+        if (PROV_OPENROUTER.equals(provider)) {
+            headers.put("HTTP-Referer", "https://github.com/gitlololik-blip/Jarvis-Android");
+            headers.put("X-Title", "ASTER Voice Assistant");
+        }
+        String resp = readResponse(openPost(url, body.toString(), headers), PROV_OPENROUTER.equals(provider) ? "OpenRouter" : "Groq");
+        JSONObject o = new JSONObject(resp);
+        JSONArray choices = o.optJSONArray("choices");
+        if (choices == null || choices.length() == 0) throw new IOException("Пустой ответ модели.");
+        return choices.getJSONObject(0).optJSONObject("message").optString("content", "").trim();
+    }
+
     private static String askGemini(String apiKey, String model, String userPrompt) throws Exception {
         String safeModel = model.replaceAll("[^A-Za-z0-9._-]", "");
         String url = "https://generativelanguage.googleapis.com/v1beta/models/" + safeModel + ":generateContent";

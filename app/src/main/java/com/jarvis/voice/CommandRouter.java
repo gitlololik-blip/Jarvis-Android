@@ -42,7 +42,9 @@ public class CommandRouter {
         ACC_TAP,
         ACC_TYPE,
         ACC_READ_AND_ASK,
+        ACC_LOCK_SCREEN,
         UNLOCK_SCREEN,
+        AGENT_TASK,
         ASK_AI
     }
 
@@ -283,9 +285,21 @@ public class CommandRouter {
             return new Action(Type.WEB_SEARCH, cleanQuery(wm.group(1)), false);
         }
 
+        // Lock / turn off screen
+        if (text.matches("выключи экран|заблокируй экран|заблокируй телефон|закрой экран|погаси экран|выруби экран|блокировка экрана|усыпи телефон")) {
+            return new Action(Type.ACC_LOCK_SCREEN, "", false);
+        }
+
         // Experimental local-only PIN unlock (requires user opt-in + saved PIN + Accessibility)
         if (text.matches("разблокируй экран|разблокируй телефон|разблокируй|открой экран|сними блокировку|разблокировка")) {
             return new Action(Type.UNLOCK_SCREEN, "", true);
+        }
+
+        // Multi-step phone agent task (e.g. "зайди в телеграм и напиши...", "напиши ... в ...")
+        if (text.matches("^(?:агент|выполни|сделай)\\s+.+")
+            || text.matches("^(?:зайди|заходи|открой|открою)\\s+(?:в\\s+|на\\s+)?.+\\s+и\\s+(?:напиши|отправь|найди|нажми|впиши|введи|открой|зайди|прочитай|выключи|включи|поставь).*")
+            || text.matches("^(?:напиши|отправь сообщение)\\s+.+\\s+(?:в|через)\\s+.+")) {
+            return new Action(Type.AGENT_TASK, raw, false);
         }
 
         // Accessibility screen-control commands (requires AsterAccessibilityService enabled)

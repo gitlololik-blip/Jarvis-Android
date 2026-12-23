@@ -79,6 +79,7 @@ public class WakeService extends Service {
     private volatile int speechId, srSession, srRetries, silentRetries, aiGen;
     private volatile int nextMicDelay = 350;
     private volatile AtomicBoolean bgWhisperCancel = new AtomicBoolean(false);
+    private volatile AtomicBoolean bgAgentCancel = new AtomicBoolean(false);
     private volatile String partialLaunchedKey = "";
     private volatile String partialLaunchedPrefix = "";
     private volatile long lastWakeMs = 0;
@@ -363,6 +364,7 @@ public class WakeService extends Service {
         srSession++;
         srPending = false;
         bgWhisperCancel.set(true);
+        bgAgentCancel.set(true);
         boolean was = srListening;
         srListening = false;
         releaseDialogLock();
@@ -715,6 +717,19 @@ public class WakeService extends Service {
                     }
                 }
                 break;
+            case ACC_LOCK_SCREEN:
+                if (!AsterAccessibilityService.isEnabled()) {
+                    speakBg("Включите спец. возможности для Aster в настройках.");
+                } else {
+                    boolean okLock = AsterAccessibilityService.lockScreen();
+                    dialogMode = false;
+                    if (okLock) speakBg("Выключаю экран.");
+                    else speakBg("Не удалось выключить экран.");
+                }
+                break;
+            case AGENT_TASK:
+                runAgentBg(act.arg);
+                break;
             case UNLOCK_SCREEN:
                 handleUnlockBg();
                 break;
@@ -761,6 +776,28 @@ public class WakeService extends Service {
         Intent i = new Intent(ACTION_CHAT_UPDATED);
         i.setPackage(getPackageName());
         sendBroadcast(i);
+    }
+
+    private void runAgentBg(String goal) {
+        if (isLocked()) {
+            speakBg("Сначала разблокируйте телефон, сэр.");
+            return;
+        }
+        final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+        bgAgentCancel = cancelFlag;
+        aiBusy = true;
+        final int cur = ++aiGen;
+        ChatMemory.add(true, goal);
+        notifyChatUpdated();
+        setPanel("Агент", "Планирую…");
+        pool.execute(() -> PhoneAgent.run(this, vault, goal, cancelFlag, new PhoneAgent.Listener() {
+            @Override public void onStep(String status) {
+                if (cur == aiGen && !cancelFlag.get()) setPanel("Агент", status);
+            }
+            @Override public void onFinished(String message, boolean needsConfirm) {
+                finishAiBg(cur, message, true);
+            }
+        }));
     }
 
     private void handleUnlockBg() {

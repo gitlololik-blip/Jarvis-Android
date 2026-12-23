@@ -74,6 +74,7 @@ public class MainActivity extends Activity {
     private volatile boolean cancelSent;
     private volatile int generation;
     private volatile AtomicBoolean whisperCancel = new AtomicBoolean(false);
+    private volatile AtomicBoolean agentCancel = new AtomicBoolean(false);
     private int speechId;
 
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
@@ -205,7 +206,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTER  v0.7.2");
+        title.setText("ASTER  v0.8.0");
         title.setTextSize(18);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
@@ -913,6 +914,14 @@ public class MainActivity extends Activity {
                     else askAI("Вот текст с экрана телефона:\n" + screen + "\n\nПросьба пользователя: " + act.arg);
                 }
                 break;
+            case ACC_LOCK_SCREEN:
+                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
+                else if (AsterAccessibilityService.lockScreen()) addBotMessageAndSpeak("Выключаю экран.");
+                else addBotMessageAndSpeak("Не удалось выключить экран.");
+                break;
+            case AGENT_TASK:
+                runAgentUi(act.arg);
+                break;
             case UNLOCK_SCREEN:
                 addBotMessageAndSpeak("Экран уже разблокирован, сэр.");
                 break;
@@ -1067,6 +1076,31 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void runAgentUi(String goal) {
+        if (busy || listening || micPending) { toast("Система занята"); return; }
+        boolean keepDialog = dialogMode;
+        silence();
+        dialogMode = keepDialog;
+        busy = true;
+        stopRequested = false;
+        cancelSent = false;
+        job = "";
+        final int current = ++generation;
+        final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+        agentCancel = cancelFlag;
+        state("Агент работает…", PURPLE, 1f);
+        pool.execute(() -> PhoneAgent.run(this, vault, goal, cancelFlag, new PhoneAgent.Listener() {
+            @Override public void onStep(String stepStatus) {
+                ui(() -> {
+                    if (current == generation) state(stepStatus, PURPLE, 0.9f);
+                });
+            }
+            @Override public void onFinished(String message, boolean needsConfirm) {
+                finish(current, message, true);
+            }
+        }));
+    }
+
     private void finish(int current, String text, boolean success) {
         ui(() -> {
             if (current != generation) return;
@@ -1085,6 +1119,7 @@ public class MainActivity extends Activity {
 
     private void cancelJob() {
         silence();
+        agentCancel.set(true);
         if (!busy) { toast("Нет активного задания"); return; }
         stopRequested = true;
         state("Запрашиваю отмену", ORANGE, 0.6f);
@@ -1272,7 +1307,7 @@ public class MainActivity extends Activity {
             12, accOn ? GREEN : ORANGE
         ), -1, 2);
         add(box, button("Открыть спец. возможности", v -> AsterAccessibilityService.openSettings(this)), -1, 6);
-        add(box, label("Нужно для команд: «назад», «домой», «листай вниз/вверх», «нажми …», «впиши …», «что на экране»", 11, MUTED), -1, 2);
+        add(box, label("Нужно для команд: «выключи экран», «назад», «домой», «листай вниз/вверх», «нажми …», «впиши …», «что на экране», «зайди в … и напиши …»", 11, MUTED), -1, 2);
 
         add(box, label("РАЗБЛОКИРОВКА ЭКРАНА (PIN, эксперимент)", 15, CYAN), -1, 16);
         boolean pinSaved = vault.hasSecret("unlock_pin");
@@ -1484,6 +1519,7 @@ public class MainActivity extends Activity {
         destroyed = true;
         generation++;
         whisperCancel.set(true);
+        agentCancel.set(true);
         try {
             unregisterReceiver(wakeStatusReceiver);
             unregisterReceiver(wakeUiReceiver);

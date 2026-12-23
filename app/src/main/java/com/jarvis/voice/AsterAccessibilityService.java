@@ -82,6 +82,12 @@ public class AsterAccessibilityService extends AccessibilityService {
         return s != null && s.performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS);
     }
 
+    public static boolean lockScreen() {
+        AsterAccessibilityService s = instance;
+        if (s == null || android.os.Build.VERSION.SDK_INT < 28) return false;
+        return s.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
+    }
+
     public static boolean scroll(boolean down) {
         AsterAccessibilityService s = instance;
         if (s == null) return false;
