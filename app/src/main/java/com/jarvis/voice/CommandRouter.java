@@ -33,6 +33,15 @@ public class CommandRouter {
         MEDIA_PAUSE,
         MEDIA_PLAY,
         CHECK_LINK,
+        ACC_BACK,
+        ACC_HOME,
+        ACC_RECENTS,
+        ACC_NOTIFICATIONS,
+        ACC_SCROLL_DOWN,
+        ACC_SCROLL_UP,
+        ACC_TAP,
+        ACC_TYPE,
+        ACC_READ_AND_ASK,
         ASK_AI
     }
 
@@ -271,6 +280,38 @@ public class CommandRouter {
         Matcher wm = WEB_SEARCH.matcher(text);
         if (wm.matches()) {
             return new Action(Type.WEB_SEARCH, cleanQuery(wm.group(1)), false);
+        }
+
+        // Accessibility screen-control commands (requires AsterAccessibilityService enabled)
+        if (text.matches("назад|вернись|вернись назад|кнопка назад")) {
+            return new Action(Type.ACC_BACK, "", false);
+        }
+        if (text.matches("домой|на главный экран|на главную|сверни|сверни приложение")) {
+            return new Action(Type.ACC_HOME, "", false);
+        }
+        if (text.matches("недавние|недавние приложения|открой недавние|список приложений")) {
+            return new Action(Type.ACC_RECENTS, "", false);
+        }
+        if (text.matches("шторка|открой шторку|уведомления|покажи уведомления|открой уведомления")) {
+            return new Action(Type.ACC_NOTIFICATIONS, "", false);
+        }
+        if (text.matches("листай вниз|прокрути вниз|скролль вниз|пролистай вниз|вниз|ниже")) {
+            return new Action(Type.ACC_SCROLL_DOWN, "", false);
+        }
+        if (text.matches("листай вверх|прокрути вверх|скролль вверх|пролистай вверх|вверх|выше")) {
+            return new Action(Type.ACC_SCROLL_UP, "", false);
+        }
+        if (text.matches("что на экране|прочитай экран|опиши экран|посмотри на экран|что тут написано|реши задачу на экране|реши что на экране|помоги с тем что на экране|помоги с экраном|объясни что на экране")) {
+            return new Action(Type.ACC_READ_AND_ASK, raw, false);
+        }
+        Matcher tapM = Pattern.compile("^(?:нажми|кликни|тапни|выбери|нажать)\\s+(?:на\\s+)?(?:кнопку\\s+)?(.+)$").matcher(text);
+        if (tapM.matches()) {
+            return new Action(Type.ACC_TAP, cleanQuery(tapM.group(1)), false);
+        }
+        String rawNoWake = raw.trim().replaceFirst("^(?i)(?:астер|астор|астр|aster|арвис|джарвис)[\\s,!.:;]*", "").trim();
+        Matcher typeM = Pattern.compile("^(?i)(?:напечатай|впиши|введи|напиши в поле|вставь)\\s+(.+)$").matcher(rawNoWake);
+        if (typeM.matches()) {
+            return new Action(Type.ACC_TYPE, typeM.group(1).trim(), false);
         }
 
         // Open app / settings (if text looks like a compound phrase without search, still open app)

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">Позволяет Aster читать текст с экрана, нажимать кнопки, прокручивать и вставлять текст в поля по вашей голосовой команде.</string>
+</resources>

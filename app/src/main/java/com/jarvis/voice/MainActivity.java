@@ -205,7 +205,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTER  v0.6.0");
+        title.setText("ASTER  v0.7.0");
         title.setTextSize(18);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
@@ -870,6 +870,49 @@ public class MainActivity extends Activity {
                 if (CommandRouter.searchWeb(this, act.arg)) addBotMessageAndSpeak("Ищу: " + act.arg);
                 else addBotMessageAndSpeak("Не удалось открыть поиск.");
                 break;
+            case ACC_BACK:
+                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
+                else { AsterAccessibilityService.goBack(); addBotMessageAndSpeak("Назад."); }
+                break;
+            case ACC_HOME:
+                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
+                else { AsterAccessibilityService.goHome(); addBotMessageAndSpeak("На главный экран."); }
+                break;
+            case ACC_RECENTS:
+                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
+                else { AsterAccessibilityService.openRecents(); addBotMessageAndSpeak("Открываю недавние."); }
+                break;
+            case ACC_NOTIFICATIONS:
+                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
+                else { AsterAccessibilityService.openNotifications(); addBotMessageAndSpeak("Открываю шторку."); }
+                break;
+            case ACC_SCROLL_DOWN:
+                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
+                else { AsterAccessibilityService.scroll(true); addBotMessageAndSpeak("Листаю вниз."); }
+                break;
+            case ACC_SCROLL_UP:
+                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
+                else { AsterAccessibilityService.scroll(false); addBotMessageAndSpeak("Листаю вверх."); }
+                break;
+            case ACC_TAP:
+                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
+                else if (AsterAccessibilityService.tapText(act.arg)) addBotMessageAndSpeak("Нажал: " + act.arg);
+                else addBotMessageAndSpeak("Не нашёл на экране кнопку " + act.arg);
+                break;
+            case ACC_TYPE:
+                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
+                else if (AsterAccessibilityService.typeText(act.arg)) addBotMessageAndSpeak("Вписал текст.");
+                else addBotMessageAndSpeak("Не нашёл поле ввода на экране.");
+                break;
+            case ACC_READ_AND_ASK:
+                if (!AsterAccessibilityService.isEnabled()) {
+                    addBotMessageAndSpeak("Сначала включите спец. возможности для Aster в ⚙ Настройках.");
+                } else {
+                    String screen = AsterAccessibilityService.readScreenSummary();
+                    if (screen.isEmpty()) addBotMessageAndSpeak("Не удалось прочитать текст с экрана.");
+                    else askAI("Вот текст с экрана телефона:\n" + screen + "\n\nПросьба пользователя: " + act.arg);
+                }
+                break;
             case ASK_AI:
                 askAI(raw);
                 break;
@@ -1218,6 +1261,15 @@ public class MainActivity extends Activity {
         add(box, label("ФОНОВЫЙ РЕЖИМ", 15, CYAN), -1, 16);
         add(box, button("Разрешить поверх окон", v -> openOverlaySettings()), -1, 6);
         add(box, button("Настройки батареи (без ограничений)", v -> openBatterySettings()), -1, 6);
+
+        add(box, label("УПРАВЛЕНИЕ ЭКРАНОМ (Accessibility)", 15, CYAN), -1, 16);
+        boolean accOn = AsterAccessibilityService.isEnabled();
+        add(box, label(
+            accOn ? "● Спец. возможности: ВКЛЮЧЕНЫ" : "● Спец. возможности: выключены",
+            12, accOn ? GREEN : ORANGE
+        ), -1, 2);
+        add(box, button("Открыть спец. возможности", v -> AsterAccessibilityService.openSettings(this)), -1, 6);
+        add(box, label("Нужно для команд: «назад», «домой», «листай вниз/вверх», «нажми …», «впиши …», «что на экране»", 11, MUTED), -1, 2);
 
         add(box, label("РАСПОЗНАВАНИЕ РЕЧИ", 15, CYAN), -1, 16);
         TextView wStatus = label(WhisperEngine.statusText(this), 12, MUTED);

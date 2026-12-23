@@ -669,6 +669,52 @@ public class WakeService extends Service {
                     speakBg("Не удалось открыть поиск.");
                 }
                 break;
+            case ACC_BACK:
+                if (!AsterAccessibilityService.isEnabled()) { speakBg("Включите спец. возможности для Aster в настройках."); }
+                else { AsterAccessibilityService.goBack(); nextMicDelay = 500; speakBg("Назад."); }
+                break;
+            case ACC_HOME:
+                if (!AsterAccessibilityService.isEnabled()) { speakBg("Включите спец. возможности для Aster в настройках."); }
+                else { AsterAccessibilityService.goHome(); nextMicDelay = 600; speakBg("На главный экран."); }
+                break;
+            case ACC_RECENTS:
+                if (!AsterAccessibilityService.isEnabled()) { speakBg("Включите спец. возможности для Aster в настройках."); }
+                else { AsterAccessibilityService.openRecents(); nextMicDelay = 600; speakBg("Открываю недавние."); }
+                break;
+            case ACC_NOTIFICATIONS:
+                if (!AsterAccessibilityService.isEnabled()) { speakBg("Включите спец. возможности для Aster в настройках."); }
+                else { AsterAccessibilityService.openNotifications(); nextMicDelay = 600; speakBg("Открываю шторку."); }
+                break;
+            case ACC_SCROLL_DOWN:
+                if (!AsterAccessibilityService.isEnabled()) { speakBg("Включите спец. возможности для Aster в настройках."); }
+                else { AsterAccessibilityService.scroll(true); nextMicDelay = 500; speakBg("Листаю вниз."); }
+                break;
+            case ACC_SCROLL_UP:
+                if (!AsterAccessibilityService.isEnabled()) { speakBg("Включите спец. возможности для Aster в настройках."); }
+                else { AsterAccessibilityService.scroll(false); nextMicDelay = 500; speakBg("Листаю вверх."); }
+                break;
+            case ACC_TAP:
+                if (!AsterAccessibilityService.isEnabled()) { speakBg("Включите спец. возможности для Aster в настройках."); }
+                else if (AsterAccessibilityService.tapText(act.arg)) { nextMicDelay = 650; speakBg("Нажал: " + act.arg); }
+                else { speakBg("Не нашёл на экране кнопку " + act.arg); }
+                break;
+            case ACC_TYPE:
+                if (!AsterAccessibilityService.isEnabled()) { speakBg("Включите спец. возможности для Aster в настройках."); }
+                else if (AsterAccessibilityService.typeText(act.arg)) { nextMicDelay = 650; speakBg("Вписал текст."); }
+                else { speakBg("Не нашёл поле ввода на экране."); }
+                break;
+            case ACC_READ_AND_ASK:
+                if (!AsterAccessibilityService.isEnabled()) {
+                    speakBg("Сначала включите спец. возможности для Aster в настройках.");
+                } else {
+                    String screen = AsterAccessibilityService.readScreenSummary();
+                    if (screen.isEmpty()) {
+                        speakBg("Не удалось прочитать текст с экрана.");
+                    } else {
+                        askAiBg("Вот текст с экрана телефона:\n" + screen + "\n\nПросьба пользователя: " + act.arg);
+                    }
+                }
+                break;
             case ASK_AI:
                 askAiBg(raw);
                 break;
