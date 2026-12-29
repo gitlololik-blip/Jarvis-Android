@@ -65,6 +65,10 @@ public class WakeService extends Service {
     private volatile double[] ownerVec;
     private Recognizer vosk;
     private AudioRecord audioRecord;
+    private android.media.audiofx.NoiseSuppressor nsEffect;
+    private android.media.audiofx.AcousticEchoCanceler aecEffect;
+    private android.media.audiofx.AutomaticGainControl agcEffect;
+    private long lastPartialWakeCheckMs = 0L;
     private WindowManager wm;
     private TextView orb, panelTitle, panelBody;
     private LinearLayout panel;
@@ -299,6 +303,16 @@ public class WakeService extends Service {
                             if (matchesStrictWake(json)) {
                                 vosk.reset();
                                 onWakeDetected();
+                            }
+                        } else {
+                            long nowMs = SystemClock.uptimeMillis();
+                            if (nowMs - lastPartialWakeCheckMs >= 280L) {
+                                lastPartialWakeCheckMs = nowMs;
+                                String partial = vosk.getPartialResult();
+                                if (matchesPartialWake(partial)) {
+                                    vosk.reset();
+                                    onWakeDetected();
+                                }
                             }
                         }
                     } catch (Exception e) {
@@ -851,10 +865,18 @@ public class WakeService extends Service {
                     if ("unlocked".equals(res)) {
                         nextMicDelay = 700;
                         speakBg("Экран разблокирован, сэр.");
-                    } else if ("pad_not_found".equals(res)) {
-                        speakBg("Не удалось найти цифровую клавиатуру на экране блокировки.");
+                    } else if (res != null && res.startsWith("pad_not_found")) {
+                        String diag = res.contains("|") ? res.substring(res.indexOf('|') + 1) : "нет деталей";
+                        ChatMemory.add(false, "Не смог найти цифровую панель PIN на экране блокировки (" + diag + "). На Android 16/OxygenOS система может скрывать кнопки PIN от спец. возможностей.");
+                        notifyChatUpdated();
+                        speakBg("Не смог найти цифровую панель. Подробности записал в чат.");
+                    } else if (res != null && res.startsWith("still_locked")) {
+                        String diag = res.contains("|") ? res.substring(res.indexOf('|') + 1) : "";
+                        ChatMemory.add(false, "Цифры PIN нажимались, но экран остался заблокирован (" + diag + "). Проверьте PIN или ограничения OxygenOS.");
+                        notifyChatUpdated();
+                        speakBg("Экран остался заблокирован. Подробности записал в чат.");
                     } else {
-                        speakBg("Не удалось разблокировать автоматически. Проверьте PIN или ограничения системы.");
+                        speakBg("Не удалось разблокировать автоматически. Подробности в чате.");
                     }
                 });
             } catch (Exception e) {
@@ -954,6 +976,10 @@ public class WakeService extends Service {
                 try {
                     AudioRecord rec = new AudioRecord(src, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
                     if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
+                        int sid = rec.getAudioSessionId();
+                        try { if (android.media.audiofx.NoiseSuppressor.isAvailable()) { nsEffect = android.media.audiofx.NoiseSuppressor.create(sid); if (nsEffect != null) nsEffect.setEnabled(true); } } catch (Throwable ignored) {}
+                        try { if (android.media.audiofx.AcousticEchoCanceler.isAvailable()) { aecEffect = android.media.audiofx.AcousticEchoCanceler.create(sid); if (aecEffect != null) aecEffect.setEnabled(true); } } catch (Throwable ignored) {}
+                        try { if (android.media.audiofx.AutomaticGainControl.isAvailable()) { agcEffect = android.media.audiofx.AutomaticGainControl.create(sid); if (agcEffect != null) agcEffect.setEnabled(true); } } catch (Throwable ignored) {}
                         rec.startRecording();
                         if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
                             audioRecord = rec;
@@ -972,6 +998,9 @@ public class WakeService extends Service {
     }
 
     private void closeAudioLocked() {
+        if (nsEffect != null) { try { nsEffect.release(); } catch (Throwable ignored) {} nsEffect = null; }
+        if (aecEffect != null) { try { aecEffect.release(); } catch (Throwable ignored) {} aecEffect = null; }
+        if (agcEffect != null) { try { agcEffect.release(); } catch (Throwable ignored) {} agcEffect = null; }
         if (audioRecord != null) {
             try { if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) audioRecord.stop(); } catch (Exception ignored) {}
             try { audioRecord.release(); } catch (Exception ignored) {}
@@ -985,12 +1014,35 @@ public class WakeService extends Service {
         if (model != null) { try { model.close(); } catch (Exception ignored) {} model = null; }
     }
 
+    private boolean matchesPartialWake(String partialJson) {
+        if (partialJson == null || partialJson.isEmpty()) return false;
+        // Skip partial trigger if speaker lock is enabled (partial JSON lacks speaker embedding)
+        if (prefs.getBoolean("speaker_lock", false) && (ownerVec != null || SpeakerAuth.load(this) != null)) {
+            return false;
+        }
+        try {
+            String p = CommandRouter.norm(new JSONObject(partialJson).optString("partial", ""));
+            if (p.isEmpty()) return false;
+            String[] words = p.split("\\s+");
+            for (String w : words) {
+                for (String target : WAKE_WORDS) {
+                    if (w.equals(target)) {
+                        lastWakeDbg = w + " (partial)";
+                        setStatus("Слышал: " + lastWakeDbg + " ✓");
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
     private boolean matchesStrictWake(String json) {
         if (json == null || json.isEmpty()) return false;
         try {
             JSONObject obj = new JSONObject(json);
             JSONArray arr = obj.optJSONArray("result");
-            if (arr == null || arr.length() == 0 || arr.length() > 3) return false;
+            if (arr == null || arr.length() == 0 || arr.length() > 12) return false;
             AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
             boolean media = am != null && am.isMusicActive();
             boolean hit = false;
@@ -1004,9 +1056,9 @@ public class WakeService extends Service {
                     bestDbg = String.format(Locale.US, "%s (%.2f, %.2fs)", word, conf, dur);
                 }
                 for (String target : WAKE_WORDS) {
-                    double minConf = "астор".equals(target) ? (media ? 0.84 : 0.70) : (media ? 0.72 : 0.60);
-                    double maxDur = "астр".equals(target) ? 1.15 : 1.30;
-                    if (word.equals(target) && conf >= minConf && dur >= 0.18 && dur <= maxDur) {
+                    double minConf = "астор".equals(target) ? (media ? 0.62 : 0.68) : (media ? 0.55 : 0.58);
+                    double maxDur = "астр".equals(target) ? 1.25 : 1.40;
+                    if (word.equals(target) && conf >= minConf && dur >= 0.16 && dur <= maxDur) {
                         hit = true;
                         break;
                     }

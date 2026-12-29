@@ -51,7 +51,7 @@ public class GeminiTtsPlayer {
 
     public static boolean isEnabled(Context c) {
         return c.getSharedPreferences("settings", Context.MODE_PRIVATE)
-            .getBoolean(PREF_ENABLED, true);
+            .getBoolean(PREF_ENABLED, false);
     }
 
     public static void setEnabled(Context c, boolean enabled) {

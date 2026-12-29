@@ -70,6 +70,7 @@ Java_com_jarvis_voice_WhisperEngine_nativeTranscribe(
     params.suppress_blank   = true;
     params.suppress_nst     = true;
     params.temperature      = 0.0f;
+    params.initial_prompt   = "Астер, Джарвис, открой приложение, найди в Ютубе, выключи экран, разблокируй экран, следующая музыка.";
 
     int rc = whisper_full(ctx, params, pcmf32.data(), static_cast<int>(pcmf32.size()));
     if (langStr != nullptr && lang != nullptr) {

@@ -206,7 +206,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTER  v0.9.1");
+        title.setText("ASTER  v0.10.0");
         title.setTextSize(18);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
@@ -1161,13 +1161,14 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void downloadWhisperUi(TextView wStatus, Button wModeBtn) {
+    private void downloadWhisperUi(String tier, TextView wStatus, Button wModeBtn) {
         if (!WhisperEngine.nativeLoaded) { toast("Движок Whisper не встроен в сборку"); return; }
+        boolean isSmall = WhisperEngine.TIER_SMALL.equals(tier);
         AlertDialog prog = new AlertDialog.Builder(this)
-            .setTitle("Загрузка Whisper base")
-            .setMessage("Подключаюсь к HuggingFace (~60 МБ)…")
+            .setTitle(isSmall ? "Загрузка Whisper small (точный)" : "Загрузка Whisper base")
+            .setMessage(isSmall ? "Подключаюсь к HuggingFace (~190 МБ)…" : "Подключаюсь к HuggingFace (~60 МБ)…")
             .setCancelable(false).show();
-        pool.execute(() -> WhisperEngine.downloadModel(this, new WhisperEngine.ProgressListener() {
+        pool.execute(() -> WhisperEngine.downloadTier(this, tier, new WhisperEngine.ProgressListener() {
             @Override public void onProgress(int pct, String status) { ui(() -> prog.setMessage(status)); }
             @Override public void onDone(boolean ok, String message) {
                 ui(() -> {
@@ -1408,8 +1409,9 @@ public class MainActivity extends Activity {
             wStatus.setText(WhisperEngine.statusText(this));
         });
         add(box, wModeBtn, -1, 6);
-        add(box, button("Скачать Whisper base (~60 МБ)", v -> downloadWhisperUi(wStatus, wModeBtn)), -1, 6);
-        add(box, button("Удалить модель Whisper", v -> {
+        add(box, button("Скачать Whisper small (точный, ~190 МБ)", v -> downloadWhisperUi(WhisperEngine.TIER_SMALL, wStatus, wModeBtn)), -1, 6);
+        add(box, button("Скачать Whisper base (лёгкий, ~60 МБ)", v -> downloadWhisperUi(WhisperEngine.TIER_BASE, wStatus, wModeBtn)), -1, 6);
+        add(box, button("Удалить модели Whisper", v -> {
             WhisperEngine.deleteModel(this);
             prefs.edit().putString("stt_engine", "system").apply();
             wModeBtn.setText("Движок речи: Системный");
