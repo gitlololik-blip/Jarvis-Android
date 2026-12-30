@@ -173,6 +173,15 @@ public class CommandRouter {
         return norm(raw).replaceFirst(WAKE_PREFIX, "").trim();
     }
 
+    public static String stripWakePreserveCase(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.trim().replaceFirst(
+            "^(?iu)(?:астер|астор|астра|астр|aster|арвис|джарвис|джорвис)[\\s,!.:;\\-]+",
+            ""
+        ).trim();
+        return cleaned.isEmpty() ? raw.trim() : cleaned;
+    }
+
     public static PartialHit findPartialApp(String partialRaw) {
         String text = stripWake(partialRaw);
         // If user is already phrasing a search query, wait for full query instead of bare app open
@@ -200,6 +209,61 @@ public class CommandRouter {
         int idx = text.indexOf(hit);
         String prefix = idx >= 0 ? text.substring(0, idx + hit.length()) : text;
         return new PartialHit(hit, prefix);
+    }
+
+    /**
+     * Pure voice-bridge routing for AsterDroid (127.0.0.1:8766):
+     * When unlocked, forwards EVERY command straight to AsterDroid without local Jarvis
+     * hijacks (except stop/cancel/link/open-remote). When locked, allows safe clock/battery/media
+     * queries or optional experimental PIN unlock.
+     */
+    public static Action routeVoiceBridge(Context c, String raw, boolean locked) {
+        String text = stripWake(raw);
+        if (text.isEmpty()) return new Action(Type.SPEAK, "", true);
+
+        if (text.matches("хватит|достаточно|хватит слушать|выключись|отбой|остановись|стоп|замолчи|тишина|отмена|отмени")) {
+            return new Action(Type.END_DIALOG, "", true);
+        }
+        if (text.matches("проверь связь|проверь подключение")) {
+            return new Action(Type.CHECK_LINK, "", true);
+        }
+        if (text.matches("открой пульт|открой приложение астер|открой астер|покажи астер|разверни астер")) {
+            return new Action(Type.OPEN_FULL_APP, "", false);
+        }
+
+        if (locked) {
+            if (text.matches("сколько времени|который час|время|сколько сейчас времени|назови время")) {
+                String time = new SimpleDateFormat("HH:mm", RU).format(new Date());
+                return new Action(Type.SPEAK, "Сейчас " + time + ".", true);
+            }
+            if (text.matches("какая сегодня дата|какое сегодня число|сегодняшняя дата|дата|какой сегодня день|какой сегодня день недели")) {
+                String date = new SimpleDateFormat("EEEE, d MMMM yyyy", RU).format(new Date());
+                return new Action(Type.SPEAK, "Сегодня " + date + " года.", true);
+            }
+            if (text.matches("заряд|какой заряд|сколько заряда|уровень заряда|сколько процентов|какой заряд батареи|сколько осталось заряда")) {
+                BatteryManager bm = (BatteryManager) c.getSystemService(Context.BATTERY_SERVICE);
+                int p = bm != null ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) : -1;
+                return new Action(Type.SPEAK,
+                    p >= 0 && p <= 100 ? "Заряд батареи " + p + " процентов." : "Не удалось определить заряд.",
+                    true);
+            }
+            if (text.matches("другую музыку|следующую музыку|следующая музыка|следующий трек|следующую песню|следующая песня|перелистни музыку|перелистни песню|перелистни трек|переключи музыку|переключи трек|переключи песню|дальше музыку|дальше трек|скипни|пропусти песню|пропусти трек|следующий")) {
+                return new Action(Type.MEDIA_NEXT, "", true);
+            }
+            if (text.matches("прошлую музыку|предыдущую музыку|предыдущий трек|предыдущую песню|прошлую песню|прошлый трек|верни прошлую|верни песню|верни трек|предыдущий|прошлую|назад музыку|прошлый")) {
+                return new Action(Type.MEDIA_PREV, "", true);
+            }
+            if (text.matches("пауза|поставь на паузу|останови музыку|выключи музыку|музыка пауза|приостанови музыку")) {
+                return new Action(Type.MEDIA_PAUSE, "", true);
+            }
+            if (text.matches(".*(?:разблокир|разбакир|разблоч)\\p{L}*.*")
+                || text.matches(".*(?:открой|включи)\\s+(?:мне\\s+)?(?:экран|телефон).*")
+                || text.matches(".*сними\\s+блок\\p{L}*.*")) {
+                return new Action(Type.UNLOCK_SCREEN, "", true);
+            }
+        }
+
+        return new Action(Type.ASK_AI, raw, false);
     }
 
     public static Action route(Context c, String raw, String lastPartialApp) {

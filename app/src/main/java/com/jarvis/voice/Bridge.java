@@ -6,9 +6,11 @@ import java.net.URL;
 import java.net.Proxy;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class Bridge {
     private static final String BASE = "http://127.0.0.1:8766";
+    private static final AtomicReference<HttpURLConnection> ACTIVE_VOICE_CONN = new AtomicReference<>(null);
 
     public static class Reply {
         public int code;
@@ -28,7 +30,7 @@ public class Bridge {
         String body,
         boolean json
     ) throws Exception {
-        return request(method, path, token, body, json, 15000);
+        return request(method, path, token, body, json, 15000, false);
     }
 
     public static Reply request(
@@ -39,8 +41,21 @@ public class Bridge {
         boolean json,
         int readTimeoutMs
     ) throws Exception {
+        return request(method, path, token, body, json, readTimeoutMs, false);
+    }
+
+    private static Reply request(
+        String method,
+        String path,
+        String token,
+        String body,
+        boolean json,
+        int readTimeoutMs,
+        boolean trackVoice
+    ) throws Exception {
         HttpURLConnection c = (HttpURLConnection)
             new URL(BASE + path).openConnection(Proxy.NO_PROXY);
+        if (trackVoice) ACTIVE_VOICE_CONN.set(c);
 
         try {
             c.setInstanceFollowRedirects(false);
@@ -95,7 +110,15 @@ public class Bridge {
             }
             return r;
         } finally {
+            if (trackVoice) ACTIVE_VOICE_CONN.compareAndSet(c, null);
             c.disconnect();
+        }
+    }
+
+    public static void abortActive() {
+        HttpURLConnection c = ACTIVE_VOICE_CONN.getAndSet(null);
+        if (c != null) {
+            try { c.disconnect(); } catch (Exception ignored) {}
         }
     }
 
@@ -125,23 +148,23 @@ public class Bridge {
     }
 
     public static String modeLabel(JSONObject h) {
-        if (h == null) return "ASTER ONLINE";
+        if (h == null) return "AsterDroid ONLINE";
         JSONObject tools = h.optJSONObject("tools");
         boolean enabled = tools != null && tools.optBoolean("enabled", false);
         String mode = tools != null
             ? tools.optString("mode", h.optString("mode", ""))
             : h.optString("mode", "");
         if (enabled && "auto".equals(mode)) {
-            return "ASTER ONLINE • AUTO (инструменты)";
+            return "AsterDroid ONLINE • AUTO (инструменты)";
         }
         if ("plan".equals(mode)) {
-            return "ASTER ONLINE • Текстовый режим";
+            return "AsterDroid ONLINE • Текстовый режим";
         }
-        return "ASTER ONLINE • " + mode;
+        return "AsterDroid ONLINE • " + mode;
     }
 
     public static Reply voice(String token, String text) throws Exception {
-        return request("POST", "/voice", token, text, false, 130000);
+        return request("POST", "/voice", token, text, false, 130000, true);
     }
 
     public static boolean auth(String token) throws Exception {

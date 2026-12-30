@@ -80,6 +80,7 @@ public class WakeService extends Service {
     private PowerManager.WakeLock dialogWakeLock;
 
     private volatile boolean ttsReady, dialogMode, srListening, srPending, aiBusy;
+    private volatile boolean awaitingCmd, lastReplyWasQuestion;
     private volatile int speechId, srSession, srRetries, silentRetries, aiGen;
     private volatile int nextMicDelay = 350;
     private volatile AtomicBoolean bgWhisperCancel = new AtomicBoolean(false);
@@ -144,6 +145,10 @@ public class WakeService extends Service {
     }
 
     private void acquireDialogLock() {
+        acquireDialogLock(180000L);
+    }
+
+    private void acquireDialogLock(long ms) {
         try {
             if (dialogWakeLock == null) {
                 PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
@@ -152,8 +157,8 @@ public class WakeService extends Service {
                     dialogWakeLock.setReferenceCounted(false);
                 }
             }
-            if (dialogWakeLock != null && !dialogWakeLock.isHeld()) {
-                dialogWakeLock.acquire(30000L);
+            if (dialogWakeLock != null) {
+                dialogWakeLock.acquire(ms);
             }
         } catch (Exception ignored) {}
     }
@@ -193,9 +198,14 @@ public class WakeService extends Service {
     private void onTtsDone(String id) {
         mainHandler.post(() -> {
             if (!id.equals("bg" + speechId) || stopping.get() || aiBusy) return;
-            if (dialogMode && !MainActivity.inForeground) {
+            boolean keepOpen = awaitingCmd
+                || lastReplyWasQuestion
+                || prefs.getBoolean("continuous_dialog", false);
+            awaitingCmd = false;
+            lastReplyWasQuestion = false;
+            if (dialogMode && keepOpen && !MainActivity.inForeground) {
                 int d = nextMicDelay;
-                nextMicDelay = 350;
+                nextMicDelay = 300;
                 scheduleBgMic(d);
             } else {
                 endOverlayDialogInternal(true);
@@ -353,32 +363,43 @@ public class WakeService extends Service {
 
     private void startOverlayDialog() {
         if (stopping.get() || !running || MainActivity.inForeground) return;
+        boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
         dialogMode = true;
         srRetries = 0;
         silentRetries = 0;
         aiBusy = false;
-        acquireDialogLock();
+        awaitingCmd = false;
+        lastReplyWasQuestion = false;
+        acquireDialogLock(180000L);
         if (tts != null) {
             tts.setSpeechRate(prefs.getFloat("rate", 1.0f));
             tts.setPitch(prefs.getFloat("pitch", 0.85f));
         }
         updateOrb(false, true);
         if (!isLocked()) {
-            showPanel("Слушаю, сэр", "Говорите команду…");
+            showPanel(bridge ? "AsterDroid" : "Aster", "Слушаю команду…");
         }
-        updateNotification("Астер слушает…");
-        speakBg("Слушаю, сэр.");
+        updateNotification(bridge ? "AsterDroid слушает…" : "Астер слушает…");
+        if (prefs.getBoolean("speak_wake_greeting", false)) {
+            awaitingCmd = true;
+            speakBg("Слушаю.");
+        } else {
+            scheduleBgMic(110);
+        }
     }
 
     private void endOverlayDialogInternal(boolean resumeVosk) {
         dialogMode = false;
         aiBusy = false;
+        awaitingCmd = false;
+        lastReplyWasQuestion = false;
         aiGen++;
         speechId++;
         srSession++;
         srPending = false;
         bgWhisperCancel.set(true);
         bgAgentCancel.set(true);
+        Bridge.abortActive();
         boolean was = srListening;
         srListening = false;
         releaseDialogLock();
@@ -388,20 +409,21 @@ public class WakeService extends Service {
             if (was && sr != null) { try { sr.cancel(); } catch (Exception ignored) {} }
             hidePanel();
             if (resumeVosk && running && !stopping.get()) {
-                updateNotification("Слушаю «Астер» в фоне");
+                updateNotification("Слушаю «Астер» для AsterDroid");
                 mainHandler.postDelayed(() -> {
                     if (running && !stopping.get() && !dialogMode && !MainActivity.inForeground) {
                         micPaused = false;
                         synchronized (micLock) { micLock.notifyAll(); }
                         updateOrb(true, false);
                     }
-                }, 450);
+                }, 400);
             }
         });
     }
 
     private void speakBg(String text) {
-        if (!isLocked()) setPanel("Говорю", text);
+        boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
+        if (!isLocked()) setPanel(bridge ? "AsterDroid" : "Aster", text);
         final int curSpeech = ++speechId;
         if (text != null && text.trim().length() >= 18 && GeminiTtsPlayer.shouldUse(this, vault)) {
             GeminiTtsPlayer.speakAsync(this, vault, text, new GeminiTtsPlayer.Callback() {
@@ -422,15 +444,19 @@ public class WakeService extends Service {
     private void speakBgSystem(int curSpeech, String text) {
         if (curSpeech != speechId) return;
         if (!ttsReady || tts == null) {
-            if (dialogMode && !MainActivity.inForeground && !aiBusy) scheduleBgMic(350);
+            boolean keepOpen = awaitingCmd || lastReplyWasQuestion || prefs.getBoolean("continuous_dialog", false);
+            awaitingCmd = false;
+            lastReplyWasQuestion = false;
+            if (dialogMode && keepOpen && !MainActivity.inForeground && !aiBusy) scheduleBgMic(300);
             else endOverlayDialogInternal(true);
             return;
         }
         int limit = Math.min(3500, TextToSpeech.getMaxSpeechInputLength());
         String spoken = text.length() > limit ? text.substring(0, limit) : text;
         if (tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "bg" + curSpeech) == TextToSpeech.ERROR) {
-            if (dialogMode && !MainActivity.inForeground && !aiBusy) scheduleBgMic(350);
-            else endOverlayDialogInternal(true);
+            awaitingCmd = false;
+            lastReplyWasQuestion = false;
+            endOverlayDialogInternal(true);
         }
     }
 
@@ -438,8 +464,12 @@ public class WakeService extends Service {
         final int session = ++srSession;
         srPending = true;
         boolean useW = WhisperEngine.useWhisper(this);
+        boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
         if (!isLocked()) {
-            setPanel(useW ? "Слушаю (Whisper)" : (srRetries == 0 ? "Слушаю, сэр" : "Повторяю микрофон…"), "Говорите команду…");
+            setPanel(
+                useW ? "Слушаю (Whisper)" : (bridge ? "AsterDroid • Слушаю" : "Слушаю"),
+                srRetries == 0 ? "Говорите команду…" : "Повторяю микрофон…"
+            );
         }
         mainHandler.postDelayed(() -> {
             if (session != srSession || !dialogMode || stopping.get() || aiBusy || MainActivity.inForeground) {
@@ -575,24 +605,34 @@ public class WakeService extends Service {
     private void onBgSrError(int session, int err) {
         srListening = false; srPending = false; srSession++;
         if ((err == 6 || err == 7) && dialogMode) {
-            if (silentRetries < 2) { silentRetries++; scheduleBgMic(600); return; }
+            if (silentRetries < 1) { silentRetries++; scheduleBgMic(500); return; }
             endOverlayDialogInternal(true);
             return;
         }
-        if ((err == 11 || err == 8 || err == 5) && dialogMode) {
+        if ((err == 11 || err == 8 || err == 5 || err == 9 || err == 3) && dialogMode) {
             releaseSr();
-            if (srRetries < 1) { srRetries++; scheduleBgMic(1100); return; }
+            if (WhisperEngine.nativeLoaded && WhisperEngine.isModelReady(this)) {
+                final int nextSess = ++srSession;
+                startBgWhisper(nextSess);
+                return;
+            }
+            if (srRetries < 1 && (err == 11 || err == 8 || err == 5)) {
+                srRetries++;
+                scheduleBgMic(900);
+                return;
+            }
         }
         if (isLocked()) {
             speakBg("Не удалось распознать речь при заблокированном экране.");
             dialogMode = false;
             return;
         }
-        showPanelError("Фон микрофона недоступен (ошибка " + err + "). Нажмите ↗");
+        showPanelError("Фон микрофона Google отклонён (ошибка " + err + "). Скачайте Whisper в ⚙.");
     }
 
     private void showPanelError(String msg) {
-        setPanel("Aster", msg);
+        boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
+        setPanel(bridge ? "AsterDroid" : "Aster", msg);
         if (!Settings.canDrawOverlays(this)) {
             Intent open = new Intent(this, MainActivity.class);
             open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -605,6 +645,7 @@ public class WakeService extends Service {
     }
 
     private void tryPartialOpenBg(String partialRaw) {
+        if (DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this))) return;
         if (!partialLaunchedKey.isEmpty() || isLocked()) return;
         CommandRouter.PartialHit hit = CommandRouter.findPartialApp(partialRaw);
         if (hit == null) return;
@@ -618,6 +659,7 @@ public class WakeService extends Service {
 
     private void handleBgCommand(String raw) {
         String text = CommandRouter.stripWake(raw);
+        boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
         if (!isLocked()) setPanel("Вы сказали", raw);
 
         String lastApp = partialLaunchedKey;
@@ -626,7 +668,7 @@ public class WakeService extends Service {
         partialLaunchedKey = "";
 
         String toRoute = raw;
-        if (!already.isEmpty() && text.startsWith(already)) {
+        if (!bridge && !already.isEmpty() && text.startsWith(already)) {
             String rest = text.substring(already.length()).replaceFirst("^(?:и|а|потом|затем|дальше)\\s+", "").trim();
             if (rest.isEmpty()) {
                 nextMicDelay = 700;
@@ -636,9 +678,11 @@ public class WakeService extends Service {
             toRoute = rest;
         }
 
-        CommandRouter.Action act = CommandRouter.route(this, toRoute, lastApp);
+        CommandRouter.Action act = bridge
+            ? CommandRouter.routeVoiceBridge(this, raw, isLocked())
+            : CommandRouter.route(this, toRoute, lastApp);
         if (isLocked() && !act.allowedWhenLocked) {
-            speakBg("Сначала разблокируйте телефон, сэр. Я услышал: " + raw);
+            speakBg("Сначала разблокируйте телефон. Я услышал: " + raw);
             return;
         }
 
@@ -652,7 +696,11 @@ public class WakeService extends Service {
                 break;
             case SPEAK:
             case CHECK_LINK:
-                speakBg(act.type == CommandRouter.Type.CHECK_LINK ? "Откройте Aster для проверки связи." : act.arg);
+                if (act.type == CommandRouter.Type.SPEAK && act.arg.isEmpty()) {
+                    endOverlayDialogInternal(true);
+                } else {
+                    speakBg(act.type == CommandRouter.Type.CHECK_LINK ? "Откройте AsterDroid Voice для проверки связи." : act.arg);
+                }
                 break;
             case MEDIA_NEXT:
                 CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_NEXT);
@@ -887,36 +935,38 @@ public class WakeService extends Service {
         });
     }
 
-    private void askAiBg(String prompt) {
+    private void askAiBg(String rawPrompt) {
         if (isLocked()) {
-            speakBg("Сначала разблокируйте телефон, сэр.");
+            speakBg("Сначала разблокируйте телефон.");
             return;
         }
         String provider = DirectAiClient.getProvider(this);
         if (!DirectAiClient.PROV_ASTERDROID.equals(provider)) {
-            runAgentBg(prompt);
+            runAgentBg(rawPrompt);
             return;
         }
+        final String prompt = CommandRouter.stripWakePreserveCase(rawPrompt);
         if (prompt.getBytes(StandardCharsets.UTF_8).length > 16384) {
             speakBg("Слишком длинный запрос.");
             return;
         }
         ChatMemory.add(true, prompt);
         notifyChatUpdated();
-        String payload = ChatMemory.buildPrompt(prompt);
+        String payload = ChatMemory.buildVoicePrompt(prompt);
         if (payload.getBytes(StandardCharsets.UTF_8).length > 15500) {
             payload = prompt;
         }
         final String toSend = payload;
 
+        acquireDialogLock(180000L);
         aiBusy = true;
         final int cur = ++aiGen;
-        setPanel("Думаю…", prompt);
+        setPanel("AsterDroid выполняет…", prompt);
         pool.execute(() -> {
             try {
                 String token = vault.read();
                 if (token.isEmpty()) {
-                    finishAiBg(cur, "Сначала выполните сопряжение в приложении Aster.", false);
+                    finishAiBg(cur, "Сначала выполните сопряжение с AsterDroid в настройках.", false);
                     return;
                 }
                 JSONObject h = Bridge.health();
@@ -931,7 +981,7 @@ public class WakeService extends Service {
                 if (cur != aiGen || !dialogMode) return;
 
                 // Fast single-request /voice endpoint (falls back to /cmd + /result on 404/405)
-                Bridge.Reply vr = Bridge.voice(token, prompt);
+                Bridge.Reply vr = Bridge.voice(token, toSend);
                 if (cur != aiGen || !dialogMode) return;
                 if (vr.code == 401) {
                     finishAiBg(cur, "Авторизация отклонена. Проверьте сопряжение.", false);
@@ -980,7 +1030,7 @@ public class WakeService extends Service {
                 }
                 if (cur == aiGen) finishAiBg(cur, "Истекло время ожидания.", false);
             } catch (Exception e) {
-                finishAiBg(cur, "Нет связи с AsterDroid.", false);
+                if (cur == aiGen && dialogMode) finishAiBg(cur, "Нет связи с AsterDroid.", false);
             }
         });
     }
@@ -993,6 +1043,8 @@ public class WakeService extends Service {
         mainHandler.post(() -> {
             if (cur != aiGen) return;
             aiBusy = false;
+            lastReplyWasQuestion = saveToMemory && text != null && text.trim().endsWith("?");
+            nextMicDelay = 300;
             if (dialogMode && !MainActivity.inForeground && !stopping.get()) speakBg(text);
         });
     }

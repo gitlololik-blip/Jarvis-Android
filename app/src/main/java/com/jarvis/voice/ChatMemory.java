@@ -6,7 +6,7 @@ import java.util.regex.Pattern;
 
 /**
  * Lightweight bounded in-memory conversation history sent to AsterDroid
- * so follow-up questions feel natural without changing server.py.
+ * so follow-up voice turns preserve context without hardcoded Jarvis persona.
  */
 public class ChatMemory {
     public static class Message {
@@ -22,8 +22,8 @@ public class ChatMemory {
     }
 
     private static final int MAX_STORED = 40;
-    private static final int MAX_CONTEXT_TURNS = 8;
-    private static final int MAX_CONTEXT_CHARS = 5500;
+    private static final int MAX_CONTEXT_TURNS = 4;
+    private static final int MAX_CONTEXT_CHARS = 3500;
     private static final List<Message> MESSAGES = new ArrayList<>();
 
     private static final Pattern DSML_TAG = Pattern.compile(
@@ -48,15 +48,19 @@ public class ChatMemory {
         MESSAGES.clear();
     }
 
+    private static boolean isWelcomeBanner(String text) {
+        return text.startsWith("Голосовой пульт для AsterDroid")
+            || text.startsWith("Привет, сэр. Я Астер");
+    }
+
     /**
-     * Wraps the user's new prompt with recent turns (if any), keeping payload
-     * well under AsterDroid's 16 KB limit.
+     * Formats recent conversation turns cleanly for AsterDroid without injecting
+     * any conflicting Jarvis persona or disabling tools.
      */
-    public static synchronized String buildPrompt(String userPrompt) {
+    public static synchronized String buildVoicePrompt(String userPrompt) {
         String current = userPrompt == null ? "" : userPrompt.trim();
         if (MESSAGES.isEmpty()) return current;
 
-        // Collect recent messages excluding a duplicate of the just-added current prompt
         int end = MESSAGES.size();
         if (end > 0 && MESSAGES.get(end - 1).fromUser && MESSAGES.get(end - 1).text.equals(current)) {
             end--;
@@ -67,23 +71,25 @@ public class ChatMemory {
         StringBuilder hist = new StringBuilder();
         for (int i = end - 1; i >= start; i--) {
             Message m = MESSAGES.get(i);
-            String role = m.fromUser ? "Пользователь: " : "Астер: ";
-            String snippet = m.text.length() > 900 ? m.text.substring(0, 900) + "…" : m.text;
+            if (isWelcomeBanner(m.text)) continue;
+            String role = m.fromUser ? "Пользователь: " : "AsterDroid: ";
+            String snippet = m.text.length() > 700 ? m.text.substring(0, 700) + "…" : m.text;
             String line = role + snippet + "\n";
             if (hist.length() + line.length() > MAX_CONTEXT_CHARS) break;
             hist.insert(0, line);
         }
         if (hist.length() == 0) return current;
 
-        return "Ты — голосовой помощник Астер. Отвечай живо, понятно и кратко по-русски. "
-            + "Инструменты управления телефоном сейчас выключены — не пиши XML/DSML-блоки или команды терминала, "
-            + "а просто отвечай текстом (если нужно действие, скажи об этом прямо).\n\n"
-            + "Недавний диалог:\n" + hist
-            + "\nНовое сообщение пользователя:\n" + current;
+        return "Недавние реплики голосового пульта:\n" + hist
+            + "\nНовая голосовая команда (выполни её и ответь кратко, понятно для озвучки):\n" + current;
+    }
+
+    public static synchronized String buildPrompt(String userPrompt) {
+        return buildVoicePrompt(userPrompt);
     }
 
     /**
-     * Strips stray DSML/tool-call markup emitted when server tools are disabled.
+     * Strips stray DSML/tool-call markup if any leaks into plain text replies.
      */
     public static String cleanAiReply(String raw) {
         if (raw == null) return "";
@@ -95,8 +101,8 @@ public class ChatMemory {
         t = t.replaceAll("(?is)<[^>]*dsml[^>]*>", "");
         t = t.replaceAll("(?m)^[ \\t]*\\r?\\n{2,}", "\n").trim();
         if (t.isEmpty() && had) {
-            return "Модель попыталась вызвать команду, но инструменты сервера сейчас отключены. Попробуй сказать иначе или задай текстовый вопрос.";
+            return "AsterDroid вернул служебный ответ без текста.";
         }
-        return t.isEmpty() ? "Получен пустой ответ от модели." : t;
+        return t.isEmpty() ? "Получен пустой ответ." : t;
     }
 }

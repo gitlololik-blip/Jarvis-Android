@@ -75,6 +75,7 @@ public class MainActivity extends Activity {
     private volatile int generation;
     private volatile AtomicBoolean whisperCancel = new AtomicBoolean(false);
     private volatile AtomicBoolean agentCancel = new AtomicBoolean(false);
+    private boolean lastFgReplyWasQuestion;
     private int speechId;
 
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
@@ -170,11 +171,16 @@ public class MainActivity extends Activity {
     private void refreshBgUi() {
         if (bgToggle == null || bgStatus == null) return;
         boolean on = WakeService.running;
-        bgToggle.setText(on ? "◎ Фон: Астер" : "◎ Фон: выкл");
+        bgToggle.setText(on ? "◎ Фон: ВКЛ" : "◎ Фон: выкл");
         bgToggle.setTextColor(on ? GREEN : CYAN);
         bgToggle.setBackground(shape(on ? Color.rgb(12, 38, 34) : SURFACE, on ? GREEN : BORDER, 14));
-        bgStatus.setText(WakeService.statusText);
-        bgStatus.setTextColor(on ? GREEN : MUTED);
+        if (on && !Settings.canDrawOverlays(this)) {
+            bgStatus.setText("Фон слушает • Для окна вне приложений включите «Поверх окон» в ⚙");
+            bgStatus.setTextColor(ORANGE);
+        } else {
+            bgStatus.setText(WakeService.statusText);
+            bgStatus.setTextColor(on ? GREEN : MUTED);
+        }
         if (orbToggle != null && prefs != null) {
             boolean showOrb = prefs.getBoolean("show_orb", false);
             orbToggle.setText(showOrb ? "Кружок: вкл" : "Кружок: выкл");
@@ -206,8 +212,8 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTER  v0.11.0");
-        title.setTextSize(18);
+        title.setText("ASTERDROID VOICE  v0.12.0");
+        title.setTextSize(17);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
         titleCol.addView(title);
@@ -245,7 +251,7 @@ public class MainActivity extends Activity {
         stCol.setOrientation(LinearLayout.VERTICAL);
         stCol.setPadding(dp(10), 0, 0, 0);
         status = new TextView(this);
-        status.setText("Готов, сэр");
+        status.setText("Готов к работе");
         status.setTextSize(16);
         status.setTypeface(Typeface.DEFAULT_BOLD);
         status.setTextColor(CYAN);
@@ -292,7 +298,7 @@ public class MainActivity extends Activity {
         input = new EditText(this);
         input.setTextColor(Color.WHITE);
         input.setHintTextColor(MUTED);
-        input.setHint("Команда или сообщение…");
+        input.setHint("Голосовая или текстовая задача для AsterDroid…");
         input.setTextSize(14);
         input.setMaxLines(4);
         input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
@@ -320,7 +326,7 @@ public class MainActivity extends Activity {
         setContentView(root);
 
         if (ChatMemory.snapshot().isEmpty()) {
-            ChatMemory.add(false, "Привет, сэр. Я Астер. Могу быстро открыть приложение, найти видео на YouTube, переключить музыку, сказать время и заряд — или просто поболтать через AsterDroid.");
+            ChatMemory.add(false, "Голосовой пульт для AsterDroid (127.0.0.1:8766). Включите «◎ Фон», позовите «Астер», «Астра» или «Джарвис» даже вне любого приложения — и сразу говорите задачу, она пойдёт напрямую в AsterDroid.");
         }
         renderChat();
 
@@ -341,6 +347,10 @@ public class MainActivity extends Activity {
         });
 
         handleWakeIntent(getIntent());
+        if (prefs.getBoolean("bg_wake", false) && !WakeService.running
+            && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            startWakeServiceNow();
+        }
         refreshBgUi();
         check();
     }
@@ -413,10 +423,15 @@ public class MainActivity extends Activity {
         WakeService.pauseMic();
         dialogMode = true;
         dialogSilentRetries = 0;
+        lastFgReplyWasQuestion = false;
         micRetries = 0;
         input.setText("");
-        if (voiceReady && tts != null) speak("Слушаю, сэр.");
-        else scheduleMic(250);
+        if (prefs.getBoolean("speak_wake_greeting", false) && voiceReady && tts != null) {
+            lastFgReplyWasQuestion = true;
+            speak("Слушаю.");
+        } else {
+            scheduleMic(120);
+        }
     }
 
     private void toggleBackgroundWake() {
@@ -551,10 +566,14 @@ public class MainActivity extends Activity {
     private void finishSpeech(String id) {
         ui(() -> {
             if (id.equals("speech" + speechId) && !busy && !listening) {
-                if (dialogMode && micActive && !micPending && !destroyed) {
-                    scheduleMic(350);
+                boolean keepOpen = dialogMode && micActive && !micPending && !destroyed
+                    && (lastFgReplyWasQuestion || prefs.getBoolean("continuous_dialog", false));
+                lastFgReplyWasQuestion = false;
+                if (keepOpen) {
+                    scheduleMic(300);
                 } else {
-                    state("Готов, сэр", CYAN, 0.2f);
+                    dialogMode = false;
+                    state("Готов к работе", CYAN, 0.2f);
                     resumeWakeLater();
                 }
             }
@@ -598,8 +617,11 @@ public class MainActivity extends Activity {
         if (curSpeech != speechId) return;
         if (!voiceReady || tts == null) {
             state("Ответ готов", GREEN, 0.3f);
-            if (dialogMode && micActive && !micPending && !busy && !destroyed) scheduleMic(350);
-            else resumeWakeLater();
+            boolean keepOpen = dialogMode && micActive && !micPending && !busy && !destroyed
+                && (lastFgReplyWasQuestion || prefs.getBoolean("continuous_dialog", false));
+            lastFgReplyWasQuestion = false;
+            if (keepOpen) scheduleMic(300);
+            else { dialogMode = false; resumeWakeLater(); }
             return;
         }
         int limit = Math.min(3500, TextToSpeech.getMaxSpeechInputLength());
@@ -607,6 +629,8 @@ public class MainActivity extends Activity {
         state("Говорю", CYAN, 0.85f);
         int result = tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "speech" + curSpeech);
         if (result == TextToSpeech.ERROR) {
+            lastFgReplyWasQuestion = false;
+            dialogMode = false;
             state("Не удалось озвучить ответ", ORANGE, 0.2f);
             resumeWakeLater();
         }
@@ -615,12 +639,13 @@ public class MainActivity extends Activity {
     private void silence() {
         dialogMode = false;
         dialogSilentRetries = 0;
+        lastFgReplyWasQuestion = false;
         speechId++;
         GeminiTtsPlayer.stop();
         if (tts != null) tts.stop();
         cancelMic();
         if (!busy) {
-            state("Готов, сэр", CYAN, 0.2f);
+            state("Готов к работе", CYAN, 0.2f);
             resumeWakeLater();
         }
     }
@@ -694,7 +719,7 @@ public class MainActivity extends Activity {
             final SpeechRecognizer current = recognizer;
             current.setRecognitionListener(new RecognitionListener() {
                 private boolean valid() { return session == micSession && current == recognizer && listening && !destroyed; }
-                @Override public void onReadyForSpeech(Bundle b) { if (valid()) state("Слушаю, сэр", CYAN, 0.9f); }
+                @Override public void onReadyForSpeech(Bundle b) { if (valid()) state("Слушаю команду…", CYAN, 0.9f); }
                 @Override public void onBeginningOfSpeech() { if (valid()) state("Слушаю…", CYAN, 1.1f); }
                 @Override public void onRmsChanged(float rms) { if (valid()) core.state(CYAN, Math.max(0.25f, Math.min(1.5f, rms / 6f))); }
                 @Override public void onBufferReceived(byte[] buffer) {}
@@ -711,7 +736,7 @@ public class MainActivity extends Activity {
                     ArrayList<String> results = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     if (results == null || results.isEmpty()) {
                         state("Не расслышал", ORANGE, 0.2f);
-                        if (dialogMode && micActive) scheduleMic(600);
+                        if (dialogMode && micActive) scheduleMic(500);
                         else resumeWakeLater();
                         return;
                     }
@@ -732,7 +757,7 @@ public class MainActivity extends Activity {
             micHandler.postDelayed(() -> {
                 if (session == micSession && listening && current == recognizer && !destroyed) {
                     cancelMic(); releaseRecognizer(); dialogMode = false;
-                    state("Готов, сэр", ORANGE, 0.2f);
+                    state("Готов к работе", ORANGE, 0.2f);
                     resumeWakeLater();
                 }
             }, 30000);
@@ -769,10 +794,10 @@ public class MainActivity extends Activity {
                         if (session != micSession || destroyed) return;
                         listening = false; micPending = false; micSession++;
                         if (dialogMode && micActive && !busy) {
-                            if (dialogSilentRetries < 2) { dialogSilentRetries++; scheduleMic(600); return; }
+                            if (dialogSilentRetries < 1) { dialogSilentRetries++; scheduleMic(500); return; }
                             dialogMode = false; dialogSilentRetries = 0;
                         }
-                        state("Готов, сэр", CYAN, 0.2f);
+                        state("Готов к работе", CYAN, 0.2f);
                         resumeWakeLater();
                     });
                     return;
@@ -809,9 +834,9 @@ public class MainActivity extends Activity {
         if (session != micSession || destroyed) return;
         listening = false; micPending = false; micSession++;
         if ((error == 6 || error == 7) && dialogMode && micActive && !busy) {
-            if (dialogSilentRetries < 2) { dialogSilentRetries++; scheduleMic(700); return; }
+            if (dialogSilentRetries < 1) { dialogSilentRetries++; scheduleMic(600); return; }
             dialogMode = false; dialogSilentRetries = 0;
-            state("Готов, сэр", CYAN, 0.2f);
+            state("Готов к работе", CYAN, 0.2f);
             resumeWakeLater();
             return;
         }
@@ -840,10 +865,16 @@ public class MainActivity extends Activity {
         raw = raw.trim();
         input.setText("");
 
-        ChatMemory.add(true, raw);
+        boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
+        String displayRaw = bridge ? CommandRouter.stripWakePreserveCase(raw) : raw;
+        if (displayRaw.isEmpty()) displayRaw = raw;
+
+        ChatMemory.add(true, displayRaw);
         renderChat();
 
-        CommandRouter.Action act = CommandRouter.route(this, raw, null);
+        CommandRouter.Action act = bridge
+            ? CommandRouter.routeVoiceBridge(this, raw, false)
+            : CommandRouter.route(this, raw, null);
         switch (act.type) {
             case END_DIALOG:
                 silence();
@@ -856,18 +887,19 @@ public class MainActivity extends Activity {
                 addBotMessageAndSpeak(act.arg);
                 break;
             case SPEAK:
-                addBotMessageAndSpeak(act.arg);
+                if (act.arg.isEmpty()) silence();
+                else addBotMessageAndSpeak(act.arg);
                 break;
             case CHECK_LINK:
                 check();
                 break;
             case MEDIA_NEXT:
                 CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_NEXT);
-                addBotMessageAndSpeak("Следующий трек, сэр.");
+                addBotMessageAndSpeak("Следующий трек.");
                 break;
             case MEDIA_PREV:
                 CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_PREVIOUS);
-                addBotMessageAndSpeak("Предыдущий трек, сэр.");
+                addBotMessageAndSpeak("Предыдущий трек.");
                 break;
             case MEDIA_PAUSE:
                 CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_PAUSE);
@@ -878,16 +910,16 @@ public class MainActivity extends Activity {
                 addBotMessageAndSpeak("Включаю.");
                 break;
             case OPEN_SETTINGS:
-                if (CommandRouter.openSettings(this)) addBotMessageAndSpeak("Открываю настройки, сэр.");
+                if (CommandRouter.openSettings(this)) addBotMessageAndSpeak("Открываю настройки.");
                 else addBotMessageAndSpeak("Не удалось открыть настройки.");
                 break;
             case OPEN_FULL_APP:
-                addBotMessageAndSpeak("Я уже открыт, сэр.");
+                addBotMessageAndSpeak("Пульт уже открыт.");
                 break;
             case OPEN_APP:
                 CommandRouter.openAppUi(this, act.arg,
-                    () -> addBotMessageAndSpeak("Открываю, сэр."),
-                    () -> addBotMessageAndSpeak("Не нашёл приложение " + act.arg + ", сэр."));
+                    () -> addBotMessageAndSpeak("Открываю."),
+                    () -> addBotMessageAndSpeak("Не нашёл приложение " + act.arg + "."));
                 break;
             case YOUTUBE_SEARCH:
                 if (CommandRouter.searchYouTube(this, act.arg)) addBotMessageAndSpeak("Ищу в Ютубе: " + act.arg);
@@ -949,10 +981,10 @@ public class MainActivity extends Activity {
                 runAgentUi(act.arg);
                 break;
             case UNLOCK_SCREEN:
-                addBotMessageAndSpeak("Экран уже разблокирован, сэр.");
+                addBotMessageAndSpeak("Экран уже разблокирован.");
                 break;
             case ASK_AI:
-                askAI(raw);
+                askAI(displayRaw);
                 break;
         }
     }
@@ -1011,7 +1043,7 @@ public class MainActivity extends Activity {
                 vault.save(token);
                 if (!Bridge.auth(token)) throw new Exception();
                 String lbl = Bridge.modeLabel(h);
-                ui(() -> { link(lbl, GREEN); addBotMessageAndSpeak("Связь с AsterDroid установлена, сэр."); });
+                ui(() -> { link(lbl, GREEN); addBotMessageAndSpeak("Связь с AsterDroid установлена."); });
             } catch (Exception e) {
                 ui(() -> { link("Ошибка сопряжения", RED); toast("Проверьте сервер и авторизацию"); });
             }
@@ -1030,7 +1062,7 @@ public class MainActivity extends Activity {
             return;
         }
 
-        String payload = ChatMemory.buildPrompt(raw);
+        String payload = ChatMemory.buildVoicePrompt(raw);
         if (payload.getBytes(StandardCharsets.UTF_8).length > 15500) payload = raw;
         final String toSend = payload;
 
@@ -1043,7 +1075,7 @@ public class MainActivity extends Activity {
         cancelSent = false;
         job = "";
         final int current = ++generation;
-        state("Думаю…", PURPLE, 1f);
+        state("AsterDroid выполняет…", PURPLE, 1f);
 
         pool.execute(() -> {
             boolean posted = false;
@@ -1058,12 +1090,12 @@ public class MainActivity extends Activity {
                 posted = true;
 
                 // Fast single-request /voice endpoint (falls back to /cmd + /result on 404/405)
-                Bridge.Reply vr = Bridge.voice(token, raw);
-                if (current != generation) return;
+                Bridge.Reply vr = Bridge.voice(token, toSend);
+                if (current != generation || stopRequested) return;
                 if (vr.code == 401) { finish(current, "Сервер отклонил авторизацию.", false); return; }
                 if (vr.code == 413) { finish(current, "Запрос слишком длинный.", false); return; }
                 if (vr.code == 200 && !vr.body.trim().isEmpty()) {
-                    if ("cancelled".equals(vr.status)) { finish(current, "Задание отменено, сэр.", true); return; }
+                    if ("cancelled".equals(vr.status)) { finish(current, "Задание отменено.", true); return; }
                     if ("error".equals(vr.status)) { finish(current, "Ошибка AsterDroid. Проверьте модель и лимиты.", false); return; }
                     finish(current, ChatMemory.cleanAiReply(vr.body), true);
                     return;
@@ -1095,7 +1127,7 @@ public class MainActivity extends Activity {
                     if (r.code == 202 || r.code == 204) { Thread.sleep(300); continue; }
                     if (r.code == 401) { finish(current, "Авторизация отклонена.", false); return; }
                     if (r.code != 200) { finish(current, "Не удалось получить результат. HTTP " + r.code, false); return; }
-                    if ("cancelled".equals(r.status)) { finish(current, "Задание отменено, сэр.", true); return; }
+                    if ("cancelled".equals(r.status)) { finish(current, "Задание отменено.", true); return; }
                     if ("error".equals(r.status)) { finish(current, "Ошибка AsterDroid. Проверьте модель и лимиты.", false); return; }
                     if ("done".equals(r.status) && !r.body.trim().isEmpty()) {
                         finish(current, ChatMemory.cleanAiReply(r.body), true);
@@ -1106,6 +1138,7 @@ public class MainActivity extends Activity {
                 }
                 finish(current, "Истекло время ожидания.", false);
             } catch (Exception e) {
+                if (stopRequested || current != generation) return;
                 finish(current, posted ? "Связь прервалась. Задание могло быть принято." : "Не удалось подключиться к AsterDroid.", false);
             }
         });
@@ -1142,10 +1175,12 @@ public class MainActivity extends Activity {
             busy = false;
             job = "";
             generation++;
+            lastFgReplyWasQuestion = success && text != null && text.trim().endsWith("?");
             ChatMemory.add(false, text);
             renderChat();
             if (success) speak(text);
             else {
+                dialogMode = false;
                 state("Проверьте состояние", ORANGE, 0.3f);
                 resumeWakeLater();
             }
@@ -1157,9 +1192,18 @@ public class MainActivity extends Activity {
         agentCancel.set(true);
         if (!busy) { toast("Нет активного задания"); return; }
         stopRequested = true;
-        state("Запрашиваю отмену", ORANGE, 0.6f);
+        Bridge.abortActive();
         String id = job;
-        if (!id.isEmpty()) sendCancel(generation, id);
+        if (!id.isEmpty()) {
+            state("Запрашиваю отмену", ORANGE, 0.6f);
+            sendCancel(generation, id);
+        } else {
+            busy = false;
+            job = "";
+            generation++;
+            state("Остановлено", ORANGE, 0.2f);
+            resumeWakeLater();
+        }
     }
 
     private synchronized void sendCancel(int current, String id) {
@@ -1328,13 +1372,37 @@ public class MainActivity extends Activity {
         code.setSaveEnabled(false);
         code.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         add(box, code, -1, 8);
-        Button connect = button("Подключить ASTER", null);
+        Button connect = button("Подключить AsterDroid", null);
         add(box, connect, -1, 6);
         add(box, button("Проверить связь", v -> check()), -1, 6);
 
-        add(box, label("ФОНОВЫЙ РЕЖИМ", 15, CYAN), -1, 16);
+        add(box, label("ФОНОВЫЙ РЕЖИМ (ВНЕ ПРИЛОЖЕНИЙ)", 15, CYAN), -1, 16);
         add(box, button("Разрешить поверх окон", v -> openOverlaySettings()), -1, 6);
         add(box, button("Настройки батареи (без ограничений)", v -> openBatterySettings()), -1, 6);
+        Button wakeGreetBtn = button(
+            prefs.getBoolean("speak_wake_greeting", false)
+                ? "Отзыв «Слушаю»: ВКЛ"
+                : "Отзыв «Слушаю»: ВЫКЛ (сразу слушает)",
+            null
+        );
+        wakeGreetBtn.setOnClickListener(v -> {
+            boolean next = !prefs.getBoolean("speak_wake_greeting", false);
+            prefs.edit().putBoolean("speak_wake_greeting", next).apply();
+            wakeGreetBtn.setText(next ? "Отзыв «Слушаю»: ВКЛ" : "Отзыв «Слушаю»: ВЫКЛ (сразу слушает)");
+        });
+        add(box, wakeGreetBtn, -1, 6);
+        Button contDialogBtn = button(
+            prefs.getBoolean("continuous_dialog", false)
+                ? "Слушать дальше после ответа: всегда"
+                : "Слушать дальше после ответа: только на вопрос",
+            null
+        );
+        contDialogBtn.setOnClickListener(v -> {
+            boolean next = !prefs.getBoolean("continuous_dialog", false);
+            prefs.edit().putBoolean("continuous_dialog", next).apply();
+            contDialogBtn.setText(next ? "Слушать дальше после ответа: всегда" : "Слушать дальше после ответа: только на вопрос");
+        });
+        add(box, contDialogBtn, -1, 6);
 
         add(box, label("УПРАВЛЕНИЕ ЭКРАНОМ (Accessibility)", 15, CYAN), -1, 16);
         boolean accOn = AsterAccessibilityService.isEnabled();
@@ -1517,23 +1585,23 @@ public class MainActivity extends Activity {
                 .putFloat("pitch", 0.5f + pitch.getProgress() / 100f)
                 .apply();
             applyVoice();
-            speak("Здравствуйте, сэр. Я Астер. Все системы готовы.");
+            speak("Привет. Голосовой пульт AsterDroid готов к работе.");
         }), -1, 8);
 
         add(box, button("Забыть подключение", v ->
             new AlertDialog.Builder(this)
                 .setTitle("Удалить данные подключения?")
-                .setMessage("Токен будет удалён из ASTER.")
+                .setMessage("Токен будет удалён из памяти приложения.")
                 .setPositiveButton("Удалить", (d, w) -> { vault.clear(); check(); })
                 .setNegativeButton("Назад", null).show()
         ), -1, 10);
 
-        add(box, label("Текстовый режим • Инструменты сервера выключены", 11, MUTED), -1, 10);
+        add(box, label("Голосовой мост • AsterDroid (127.0.0.1:8766)", 11, MUTED), -1, 10);
 
         ScrollView sv = new ScrollView(this);
         sv.addView(box);
         AlertDialog dialog = new AlertDialog.Builder(this)
-            .setTitle("Настройки ASTER")
+            .setTitle("Настройки AsterDroid Voice")
             .setView(sv)
             .setNegativeButton("Закрыть", null)
             .create();
@@ -1570,7 +1638,7 @@ public class MainActivity extends Activity {
         dialogSilentRetries = 0;
         if (listening || micPending) {
             cancelMic();
-            state("Готов, сэр", CYAN, 0.2f);
+            state("Готов к работе", CYAN, 0.2f);
         }
         if (core != null) core.animateCore(false);
         if (WakeService.running) {
@@ -1587,6 +1655,7 @@ public class MainActivity extends Activity {
         generation++;
         whisperCancel.set(true);
         agentCancel.set(true);
+        Bridge.abortActive();
         try {
             unregisterReceiver(wakeStatusReceiver);
             unregisterReceiver(wakeUiReceiver);
