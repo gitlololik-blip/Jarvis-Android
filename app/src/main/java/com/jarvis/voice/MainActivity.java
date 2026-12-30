@@ -3,7 +3,6 @@ package com.jarvis.voice;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.KeyguardManager;
 import android.content.*;
 import android.content.pm.*;
 import android.graphics.*;
@@ -74,7 +73,6 @@ public class MainActivity extends Activity {
     private volatile boolean cancelSent;
     private volatile int generation;
     private volatile AtomicBoolean whisperCancel = new AtomicBoolean(false);
-    private volatile AtomicBoolean agentCancel = new AtomicBoolean(false);
     private boolean lastFgReplyWasQuestion;
     private int speechId;
 
@@ -193,6 +191,8 @@ public class MainActivity extends Activity {
         super.onCreate(saved);
         vault = new Vault(this);
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        // Clean out any legacy standalone-assistant preferences
+        prefs.edit().remove("ai_provider").remove("gemini_tts_enabled").apply();
 
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
@@ -207,18 +207,17 @@ public class MainActivity extends Activity {
             return insets;
         });
 
-        // Header bar (AsterDroid-style minimal)
         LinearLayout header = row();
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTERDROID VOICE  v0.12.2");
+        title.setText("ASTERDROID VOICE  v0.13.0");
         title.setTextSize(17);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
         titleCol.addView(title);
         connection = new TextView(this);
-        connection.setText("●  Проверяю сервер");
+        connection.setText("●  Проверяю сервер AsterDroid");
         connection.setTextSize(11);
         connection.setTextColor(ORANGE);
         titleCol.addView(connection);
@@ -240,7 +239,6 @@ public class MainActivity extends Activity {
         header.addView(cfgBtn, new LinearLayout.LayoutParams(dp(44), dp(38)));
         root.addView(header, new LinearLayout.LayoutParams(-1, -2));
 
-        // Compact Core orb + status row
         LinearLayout coreRow = row();
         coreRow.setPadding(0, dp(4), 0, dp(4));
         core = new CoreView(this);
@@ -264,7 +262,6 @@ public class MainActivity extends Activity {
         coreRow.addView(stCol, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(coreRow, new LinearLayout.LayoutParams(-1, -2));
 
-        // Scrollable chat area
         chatScroll = new ScrollView(this);
         chatScroll.setFillViewport(true);
         chatScroll.setBackground(shape(Color.rgb(9, 14, 23), Color.rgb(18, 38, 52), 16));
@@ -276,7 +273,6 @@ public class MainActivity extends Activity {
         chatLp.setMargins(0, dp(6), 0, dp(8));
         root.addView(chatScroll, chatLp);
 
-        // Quick toggle row
         LinearLayout toggles = row();
         bgToggle = button("◎ Фон: выкл", v -> toggleBackgroundWake());
         cell(toggles, bgToggle);
@@ -292,7 +288,6 @@ public class MainActivity extends Activity {
         cell(toggles, stopBtn);
         add(root, toggles, -1, 0);
 
-        // Input bar
         LinearLayout dock = row();
         dock.setPadding(0, dp(8), 0, 0);
         input = new EditText(this);
@@ -326,7 +321,9 @@ public class MainActivity extends Activity {
         setContentView(root);
 
         if (ChatMemory.snapshot().isEmpty()) {
-            ChatMemory.add(false, "Голосовой пульт для AsterDroid (127.0.0.1:8766). Включите «◎ Фон», позовите «Астер», «Астра» или «Джарвис» даже вне любого приложения — и сразу говорите задачу, она пойдёт напрямую в AsterDroid.");
+            ChatMemory.add(false,
+                "Голосовой пульт для AsterDroid (127.0.0.1:8766). Включите «◎ Фон» и позовите «Астер», «Астр», «Астор», «Астра» или «Джарвис» — задачи идут напрямую в AsterDroid, а музыка, громкость, время и разблокировка срабатывают мгновенно локально."
+            );
         }
         renderChat();
 
@@ -448,6 +445,7 @@ public class MainActivity extends Activity {
         }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 23);
+            return;
         }
         startWakeServiceNow();
     }
@@ -458,7 +456,7 @@ public class MainActivity extends Activity {
         try {
             startForegroundService(start);
             prefs.edit().putBoolean("bg_wake", true).apply();
-            toast("Запускаю фоновый режим «Астер»");
+            toast("Запускаю фоновый режим AsterDroid");
             if (!Settings.canDrawOverlays(this)) {
                 ChatMemory.add(false, "Фон запущен. Для всплывающего окна поверх других приложений откройте «⚙» → «Разрешить поверх окон».");
                 renderChat();
@@ -522,7 +520,7 @@ public class MainActivity extends Activity {
                 rec.startRecording();
                 ui(() -> {
                     prog.setTitle("Говорите сейчас (5 сек)");
-                    prog.setMessage("Скажите спокойно фразу, например:\n«Астер, открой хром, проверь время и какой заряд»");
+                    prog.setMessage("Произнесите спокойно 2–3 раза:\n«Астер, Астор, Астр, Джарвис — привет»");
                 });
                 short[] buf = new short[2048];
                 long end = SystemClock.uptimeMillis() + 5000;
@@ -591,30 +589,6 @@ public class MainActivity extends Activity {
 
     private void speak(String text) {
         final int curSpeech = ++speechId;
-        if (text != null && text.trim().length() >= 12 && GeminiTtsPlayer.shouldUse(this, vault)) {
-            state("Готовлю голос Gemini…", CYAN, 0.45f);
-            GeminiTtsPlayer.speakAsync(this, vault, text, new GeminiTtsPlayer.Callback() {
-                @Override public void onStarted() {
-                    ui(() -> {
-                        if (curSpeech == speechId) state("Говорю (Gemini)", CYAN, 0.9f);
-                    });
-                }
-                @Override public void onDone() {
-                    finishSpeech("speech" + curSpeech);
-                }
-                @Override public void onFallback(String reason) {
-                    ui(() -> {
-                        if (curSpeech == speechId) speakSystem(curSpeech, text);
-                    });
-                }
-            });
-            return;
-        }
-        speakSystem(curSpeech, text);
-    }
-
-    private void speakSystem(int curSpeech, String text) {
-        if (curSpeech != speechId) return;
         if (!voiceReady || tts == null) {
             state("Ответ готов", GREEN, 0.3f);
             boolean keepOpen = dialogMode && micActive && !micPending && !busy && !destroyed
@@ -624,8 +598,9 @@ public class MainActivity extends Activity {
             else { dialogMode = false; resumeWakeLater(); }
             return;
         }
+        String clean = text == null ? "" : text;
         int limit = Math.min(3500, TextToSpeech.getMaxSpeechInputLength());
-        String spoken = text.length() > limit ? text.substring(0, limit) : text;
+        String spoken = clean.length() > limit ? clean.substring(0, limit) : clean;
         state("Говорю", CYAN, 0.85f);
         int result = tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "speech" + curSpeech);
         if (result == TextToSpeech.ERROR) {
@@ -641,7 +616,6 @@ public class MainActivity extends Activity {
         dialogSilentRetries = 0;
         lastFgReplyWasQuestion = false;
         speechId++;
-        GeminiTtsPlayer.stop();
         if (tts != null) tts.stop();
         cancelMic();
         if (!busy) {
@@ -715,7 +689,8 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            if (recognizer == null) recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            releaseRecognizer();
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this);
             final SpeechRecognizer current = recognizer;
             current.setRecognitionListener(new RecognitionListener() {
                 private boolean valid() { return session == micSession && current == recognizer && listening && !destroyed; }
@@ -734,6 +709,7 @@ public class MainActivity extends Activity {
                     if (!valid()) return;
                     listening = false; micPending = false; micSession++; micRetries = 0; dialogSilentRetries = 0;
                     ArrayList<String> results = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    releaseRecognizer();
                     if (results == null || results.isEmpty()) {
                         state("Не расслышал", ORANGE, 0.2f);
                         if (dialogMode && micActive) scheduleMic(500);
@@ -760,7 +736,7 @@ public class MainActivity extends Activity {
                     state("Готов к работе", ORANGE, 0.2f);
                     resumeWakeLater();
                 }
-            }, 30000);
+            }, 25000);
         } catch (Exception e) {
             microphoneError(session, 5);
         }
@@ -833,6 +809,7 @@ public class MainActivity extends Activity {
     private void microphoneError(int session, int error) {
         if (session != micSession || destroyed) return;
         listening = false; micPending = false; micSession++;
+        releaseRecognizer();
         if ((error == 6 || error == 7) && dialogMode && micActive && !busy) {
             if (dialogSilentRetries < 1) { dialogSilentRetries++; scheduleMic(600); return; }
             dialogMode = false; dialogSilentRetries = 0;
@@ -841,7 +818,6 @@ public class MainActivity extends Activity {
             return;
         }
         if (error == 11 || error == 8 || error == 5) {
-            releaseRecognizer();
             if (micRetries < 1 && micActive && !busy) { micRetries++; scheduleMic(1200); return; }
         }
         dialogMode = false;
@@ -855,7 +831,6 @@ public class MainActivity extends Activity {
         if (request == 21 && grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) listen();
         else if (request == 22 && grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) toggleBackgroundWake();
         else if (request == 23) { if (!WakeService.running) startWakeServiceNow(); }
-        else if (request == 24) toast("Разрешения обновлены");
         else if (request == 21 || request == 22) toast("Разрешите доступ к микрофону");
     }
 
@@ -865,26 +840,18 @@ public class MainActivity extends Activity {
         raw = raw.trim();
         input.setText("");
 
-        boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
-        String displayRaw = bridge ? CommandRouter.stripWakePreserveCase(raw) : raw;
+        String displayRaw = CommandRouter.stripWakePreserveCase(raw);
         if (displayRaw.isEmpty()) displayRaw = raw;
 
         ChatMemory.add(true, displayRaw);
         renderChat();
 
-        CommandRouter.Action act = bridge
-            ? CommandRouter.routeVoiceBridge(this, raw, false)
-            : CommandRouter.route(this, raw, null);
+        CommandRouter.Action act = CommandRouter.routeAsterDroid(this, raw);
         switch (act.type) {
             case END_DIALOG:
                 silence();
                 ChatMemory.add(false, "Диалог на паузе.");
                 renderChat();
-                break;
-            case STOP:
-                dialogMode = false;
-                dialogSilentRetries = 0;
-                addBotMessageAndSpeak(act.arg);
                 break;
             case SPEAK:
                 if (act.arg.isEmpty()) silence();
@@ -892,6 +859,9 @@ public class MainActivity extends Activity {
                 break;
             case CHECK_LINK:
                 check();
+                break;
+            case OPEN_FULL_APP:
+                addBotMessageAndSpeak("Пульт уже открыт.");
                 break;
             case MEDIA_NEXT:
                 CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_NEXT);
@@ -909,110 +879,45 @@ public class MainActivity extends Activity {
                 CommandRouter.dispatchMediaKey(this, KeyEvent.KEYCODE_MEDIA_PLAY);
                 addBotMessageAndSpeak("Включаю.");
                 break;
-            case OPEN_SETTINGS:
-                if (CommandRouter.openSettings(this)) addBotMessageAndSpeak("Открываю настройки.");
-                else addBotMessageAndSpeak("Не удалось открыть настройки.");
+            case VOLUME_UP:
+                CommandRouter.adjustVolume(this, true);
+                addBotMessageAndSpeak("Громче.");
                 break;
-            case OPEN_FULL_APP:
-                addBotMessageAndSpeak("Пульт уже открыт.");
+            case VOLUME_DOWN:
+                CommandRouter.adjustVolume(this, false);
+                addBotMessageAndSpeak("Тише.");
                 break;
-            case OPEN_APP:
-                CommandRouter.openAppUi(this, act.arg,
-                    () -> addBotMessageAndSpeak("Открываю."),
-                    () -> addBotMessageAndSpeak("Не нашёл приложение " + act.arg + "."));
-                break;
-            case YOUTUBE_SEARCH:
-                if (CommandRouter.searchYouTube(this, act.arg)) addBotMessageAndSpeak("Ищу в Ютубе: " + act.arg);
-                else addBotMessageAndSpeak("Не удалось открыть поиск в Ютубе.");
-                break;
-            case WEB_SEARCH:
-                if (CommandRouter.searchWeb(this, act.arg)) addBotMessageAndSpeak("Ищу: " + act.arg);
-                else addBotMessageAndSpeak("Не удалось открыть поиск.");
-                break;
-            case ACC_BACK:
-                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
-                else { AsterAccessibilityService.goBack(); addBotMessageAndSpeak("Назад."); }
-                break;
-            case ACC_HOME:
-                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
-                else { AsterAccessibilityService.goHome(); addBotMessageAndSpeak("На главный экран."); }
-                break;
-            case ACC_RECENTS:
-                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
-                else { AsterAccessibilityService.openRecents(); addBotMessageAndSpeak("Открываю недавние."); }
-                break;
-            case ACC_NOTIFICATIONS:
-                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
-                else { AsterAccessibilityService.openNotifications(); addBotMessageAndSpeak("Открываю шторку."); }
-                break;
-            case ACC_SCROLL_DOWN:
-                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
-                else { AsterAccessibilityService.scroll(true); addBotMessageAndSpeak("Листаю вниз."); }
-                break;
-            case ACC_SCROLL_UP:
-                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
-                else { AsterAccessibilityService.scroll(false); addBotMessageAndSpeak("Листаю вверх."); }
-                break;
-            case ACC_TAP:
-                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
-                else if (AsterAccessibilityService.tapText(act.arg)) addBotMessageAndSpeak("Нажал: " + act.arg);
-                else addBotMessageAndSpeak("Не нашёл на экране кнопку " + act.arg);
-                break;
-            case ACC_TYPE:
-                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
-                else if (AsterAccessibilityService.typeText(act.arg)) addBotMessageAndSpeak("Вписал текст.");
-                else addBotMessageAndSpeak("Не нашёл поле ввода на экране.");
-                break;
-            case ACC_READ_AND_ASK:
-                if (!AsterAccessibilityService.isEnabled()) {
-                    addBotMessageAndSpeak("Сначала включите спец. возможности для Aster в ⚙ Настройках.");
+            case LOCK_SCREEN:
+                if (AsterAccessibilityService.isEnabled()) {
+                    if (AsterAccessibilityService.lockScreen()) addBotMessageAndSpeak("Выключаю экран.");
+                    else addBotMessageAndSpeak("Не удалось выключить экран.");
                 } else {
-                    String screen = AsterAccessibilityService.readScreenSummary();
-                    if (screen.isEmpty()) addBotMessageAndSpeak("Не удалось прочитать текст с экрана.");
-                    else askAI("Вот текст с экрана телефона:\n" + screen + "\n\nПросьба пользователя: " + act.arg);
+                    askAsterDroid(displayRaw);
                 }
-                break;
-            case ACC_LOCK_SCREEN:
-                if (!AsterAccessibilityService.isEnabled()) addBotMessageAndSpeak("Включите спец. возможности для Aster в ⚙ Настройках.");
-                else if (AsterAccessibilityService.lockScreen()) addBotMessageAndSpeak("Выключаю экран.");
-                else addBotMessageAndSpeak("Не удалось выключить экран.");
-                break;
-            case AGENT_TASK:
-                runAgentUi(act.arg);
                 break;
             case UNLOCK_SCREEN:
                 addBotMessageAndSpeak("Экран уже разблокирован.");
                 break;
-            case ASK_AI:
-                askAI(displayRaw);
+            case ASK_ASTERDROID:
+            default:
+                askAsterDroid(displayRaw);
                 break;
         }
     }
 
     private void check() {
-        String provider = DirectAiClient.getProvider(this);
-        if (!DirectAiClient.PROV_ASTERDROID.equals(provider)) {
-            boolean hasKey = vault.hasSecret(DirectAiClient.secretKeyName(provider));
-            String model = DirectAiClient.getModel(this, provider);
-            if (hasKey) {
-                link(DirectAiClient.providerTitle(provider) + " • " + model, GREEN);
-            } else {
-                link(DirectAiClient.providerTitle(provider) + " • Нужен API-ключ", ORANGE);
-            }
-            return;
-        }
-        link("Проверяю подключение", ORANGE);
+        link("Проверяю AsterDroid…", ORANGE);
         pool.execute(() -> {
             try {
                 JSONObject h = Bridge.health();
-                if (!Bridge.compatibleMode(h)) { ui(() -> link("Проверьте режим сервера (не yolo)", ORANGE)); return; }
+                if (!Bridge.compatibleMode(h)) { ui(() -> link("Проверьте режим сервера (нужен plan или auto)", ORANGE)); return; }
                 String token = vault.read();
-                if (token.isEmpty()) { ui(() -> link("Сервер доступен • Нужно сопряжение", ORANGE)); return; }
+                if (token.isEmpty()) { ui(() -> link("Сервер доступен • Нужно сопряжение в ⚙", ORANGE)); return; }
                 boolean ok = Bridge.auth(token);
                 String lbl = Bridge.modeLabel(h);
                 ui(() -> link(ok ? lbl : "Нужно повторное сопряжение", ok ? GREEN : ORANGE));
             } catch (Exception e) {
-                ui(() -> link("Нет связи с AsterDroid", RED));
+                ui(() -> link("Нет связи с AsterDroid (127.0.0.1:8766)", RED));
             }
         });
     }
@@ -1045,22 +950,14 @@ public class MainActivity extends Activity {
                 String lbl = Bridge.modeLabel(h);
                 ui(() -> { link(lbl, GREEN); addBotMessageAndSpeak("Связь с AsterDroid установлена."); });
             } catch (Exception e) {
-                ui(() -> { link("Ошибка сопряжения", RED); toast("Проверьте сервер и авторизацию"); });
+                ui(() -> { link("Ошибка сопряжения", RED); toast("Проверьте сервер AsterDroid"); });
             }
         });
     }
 
-    private void askAI(String raw) {
+    private void askAsterDroid(String raw) {
         if (busy || listening || micPending) { toast("Система занята"); return; }
         if (raw.getBytes(StandardCharsets.UTF_8).length > 16384) { toast("Слишком длинный запрос"); return; }
-        KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
-        if (km != null && km.isDeviceLocked()) { toast("Разблокируйте телефон"); return; }
-
-        String provider = DirectAiClient.getProvider(this);
-        if (!DirectAiClient.PROV_ASTERDROID.equals(provider)) {
-            runAgentUi(raw);
-            return;
-        }
 
         String payload = ChatMemory.buildVoicePrompt(raw);
         if (payload.getBytes(StandardCharsets.UTF_8).length > 15500) payload = raw;
@@ -1084,12 +981,11 @@ public class MainActivity extends Activity {
                 if (token.isEmpty()) { finish(current, "Сначала подключите AsterDroid в ⚙ Настройках.", false); return; }
                 JSONObject h = Bridge.health();
                 if (!Bridge.compatibleMode(h)) { finish(current, "Режим сервера не поддерживается (ожидается plan или auto).", false); return; }
-                if (!Bridge.auth(token)) { finish(current, "Авторизация отклонена. Проверьте сопряжение.", false); return; }
+                if (!Bridge.auth(token)) { finish(current, "Авторизация отклонена. Проверьте сопряжение в ⚙.", false); return; }
                 if (h.optBoolean("busy", false)) { finish(current, "AsterDroid сейчас занят прошлой задачей.", false); return; }
                 if (stopRequested) { finish(current, "Запрос не отправлен.", false); return; }
                 posted = true;
 
-                // Fast single-request /voice endpoint (falls back to /cmd + /result on 404/405)
                 Bridge.Reply vr = Bridge.voice(token, toSend);
                 if (current != generation || stopRequested) return;
                 if (vr.code == 401) { finish(current, "Сервер отклонил авторизацию.", false); return; }
@@ -1144,31 +1040,6 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void runAgentUi(String goal) {
-        if (busy || listening || micPending) { toast("Система занята"); return; }
-        boolean keepDialog = dialogMode;
-        silence();
-        dialogMode = keepDialog;
-        busy = true;
-        stopRequested = false;
-        cancelSent = false;
-        job = "";
-        final int current = ++generation;
-        final AtomicBoolean cancelFlag = new AtomicBoolean(false);
-        agentCancel = cancelFlag;
-        state("Агент работает…", PURPLE, 1f);
-        pool.execute(() -> PhoneAgent.run(this, vault, goal, cancelFlag, new PhoneAgent.Listener() {
-            @Override public void onStep(String stepStatus) {
-                ui(() -> {
-                    if (current == generation) state(stepStatus, PURPLE, 0.9f);
-                });
-            }
-            @Override public void onFinished(String message, boolean needsConfirm) {
-                finish(current, message, true);
-            }
-        }));
-    }
-
     private void finish(int current, String text, boolean success) {
         ui(() -> {
             if (current != generation) return;
@@ -1181,7 +1052,7 @@ public class MainActivity extends Activity {
             if (success) speak(text);
             else {
                 dialogMode = false;
-                state("Проверьте состояние", ORANGE, 0.3f);
+                state("Проверьте подключение", ORANGE, 0.3f);
                 resumeWakeLater();
             }
         });
@@ -1189,7 +1060,6 @@ public class MainActivity extends Activity {
 
     private void cancelJob() {
         silence();
-        agentCancel.set(true);
         if (!busy) { toast("Нет активного задания"); return; }
         stopRequested = true;
         Bridge.abortActive();
@@ -1262,105 +1132,7 @@ public class MainActivity extends Activity {
         box.setPadding(dp(18), dp(10), dp(18), dp(18));
         box.setBackgroundColor(BG);
 
-        // Direct AI Provider & encrypted API key settings
-        add(box, label("МОЗГ ИИ (ПРЯМОЙ API / ASTERDROID)", 15, CYAN), -1, 0);
-        String[] providers = new String[]{
-            DirectAiClient.PROV_ASTERDROID,
-            DirectAiClient.PROV_GEMINI,
-            DirectAiClient.PROV_GROQ,
-            DirectAiClient.PROV_OPENROUTER
-        };
-        String curProv = DirectAiClient.getProvider(this);
-        TextView aiStatus = label(
-            DirectAiClient.PROV_ASTERDROID.equals(curProv)
-                ? "Активен: AsterDroid (локальный сервер)"
-                : (vault.hasSecret(DirectAiClient.secretKeyName(curProv))
-                    ? "Ключ сохранён в Keystore • модель: " + DirectAiClient.getModel(this, curProv)
-                    : "Ключ не задан для " + DirectAiClient.providerTitle(curProv)),
-            12, MUTED
-        );
-        add(box, aiStatus, -1, 2);
-
-        EditText apiKeyInput = new EditText(this);
-        apiKeyInput.setHint("Вставьте API-ключ (хранится зашифрованно)");
-        apiKeyInput.setHintTextColor(MUTED);
-        apiKeyInput.setTextColor(Color.WHITE);
-        apiKeyInput.setTextSize(13);
-        apiKeyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        apiKeyInput.setSaveEnabled(false);
-        apiKeyInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        apiKeyInput.setBackground(shape(SURFACE, BORDER, 12));
-        apiKeyInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-
-        EditText modelInput = new EditText(this);
-        modelInput.setHint("Имя модели");
-        modelInput.setHintTextColor(MUTED);
-        modelInput.setTextColor(Color.WHITE);
-        modelInput.setTextSize(13);
-        modelInput.setText(DirectAiClient.getModel(this, curProv));
-        modelInput.setBackground(shape(SURFACE, BORDER, 12));
-        modelInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-
-        Button provBtn = button("Провайдер: " + DirectAiClient.providerTitle(curProv), null);
-        provBtn.setOnClickListener(v -> {
-            String active = DirectAiClient.getProvider(this);
-            int idx = 0;
-            for (int i = 0; i < providers.length; i++) if (providers[i].equals(active)) { idx = i; break; }
-            String next = providers[(idx + 1) % providers.length];
-            DirectAiClient.setProvider(this, next);
-            provBtn.setText("Провайдер: " + DirectAiClient.providerTitle(next));
-            modelInput.setText(DirectAiClient.getModel(this, next));
-            apiKeyInput.setText("");
-            aiStatus.setText(
-                DirectAiClient.PROV_ASTERDROID.equals(next)
-                    ? "Активен: AsterDroid (локальный сервер)"
-                    : (vault.hasSecret(DirectAiClient.secretKeyName(next))
-                        ? "Ключ сохранён в Keystore • модель: " + DirectAiClient.getModel(this, next)
-                        : "Ключ не задан для " + DirectAiClient.providerTitle(next))
-            );
-            check();
-        });
-        add(box, provBtn, -1, 6);
-        add(box, apiKeyInput, -1, 6);
-        add(box, modelInput, -1, 6);
-        add(box, button("Сохранить ключ и модель", v -> {
-            String active = DirectAiClient.getProvider(this);
-            if (DirectAiClient.PROV_ASTERDROID.equals(active)) {
-                toast("Сначала выберите Gemini, Groq или OpenRouter");
-                return;
-            }
-            String mName = modelInput.getText().toString().trim();
-            DirectAiClient.setModel(this, active, mName);
-            String keyVal = apiKeyInput.getText().toString().trim();
-            if (!keyVal.isEmpty()) {
-                try {
-                    vault.saveSecret(DirectAiClient.secretKeyName(active), keyVal);
-                    apiKeyInput.setText("");
-                    toast("Ключ зашифрован и сохранён");
-                } catch (Exception e) {
-                    toast("Не удалось сохранить ключ");
-                }
-            } else {
-                toast("Модель сохранена");
-            }
-            aiStatus.setText(
-                vault.hasSecret(DirectAiClient.secretKeyName(active))
-                    ? "Ключ сохранён в Keystore • модель: " + DirectAiClient.getModel(this, active)
-                    : "Ключ не задан для " + DirectAiClient.providerTitle(active)
-            );
-            check();
-        }), -1, 6);
-        add(box, button("Удалить API-ключ провайдера", v -> {
-            String active = DirectAiClient.getProvider(this);
-            if (DirectAiClient.PROV_ASTERDROID.equals(active)) return;
-            vault.clearSecret(DirectAiClient.secretKeyName(active));
-            apiKeyInput.setText("");
-            aiStatus.setText("Ключ не задан для " + DirectAiClient.providerTitle(active));
-            check();
-            toast("Ключ удалён");
-        }), -1, 6);
-
-        add(box, label("ASTERDROID (127.0.0.1:8766)", 15, CYAN), -1, 16);
+        add(box, label("ASTERDROID (127.0.0.1:8766)", 15, CYAN), -1, 0);
         EditText code = new EditText(this);
         code.setHint("Одноразовый код (6 цифр)");
         code.setHintTextColor(MUTED);
@@ -1404,40 +1176,25 @@ public class MainActivity extends Activity {
         });
         add(box, contDialogBtn, -1, 6);
 
-        add(box, label("УПРАВЛЕНИЕ ЭКРАНОМ (Accessibility)", 15, CYAN), -1, 16);
+        add(box, label("РАЗБЛОКИРОВКА ЭКРАНА (PIN, локально)", 15, CYAN), -1, 16);
         boolean accOn = AsterAccessibilityService.isEnabled();
         add(box, label(
             accOn ? "● Спец. возможности: ВКЛЮЧЕНЫ" : "● Спец. возможности: выключены",
             12, accOn ? GREEN : ORANGE
         ), -1, 2);
         add(box, button("Открыть спец. возможности", v -> AsterAccessibilityService.openSettings(this)), -1, 6);
-        add(box, button("Доступ к контактам и файлам", v -> {
-            java.util.List<String> perms = new java.util.ArrayList<>();
-            perms.add(Manifest.permission.READ_CONTACTS);
-            if (Build.VERSION.SDK_INT >= 33) {
-                perms.add(Manifest.permission.READ_MEDIA_IMAGES);
-                perms.add(Manifest.permission.READ_MEDIA_VIDEO);
-                perms.add(Manifest.permission.READ_MEDIA_AUDIO);
-            } else {
-                perms.add(Manifest.permission.READ_EXTERNAL_STORAGE);
-            }
-            requestPermissions(perms.toArray(new String[0]), 24);
-        }), -1, 6);
-        add(box, label("Нужно для действий агента: экран, нажатия, ввод текста, выключение экрана, поиск файлов и контактов", 11, MUTED), -1, 2);
-
-        add(box, label("РАЗБЛОКИРОВКА ЭКРАНА (PIN, эксперимент)", 15, CYAN), -1, 16);
         boolean pinSaved = vault.hasSecret("unlock_pin");
         boolean pinEnabled = prefs.getBoolean("pin_unlock_enabled", false);
         TextView pinStatus = label(
-            (pinSaved ? "PIN сохранён в Keystore" : "PIN не сохранён")
+            (pinSaved ? "PIN сохранён" : "PIN не сохранён")
                 + " • " + (pinEnabled ? "ВКЛ" : "ВЫКЛ"),
             12, pinEnabled && pinSaved ? GREEN : ORANGE
         );
         add(box, pinStatus, -1, 2);
-        add(box, label("Хранится только на телефоне (не уходит в ИИ и логи). Ослабляет защиту экрана — рекомендуется включить «Только мой голос». На Android 16 система может блокировать нажатия на экране блокировки.", 11, MUTED), -1, 2);
+        add(box, label("PIN хранится зашифрованно только на устройстве (для голосовой команды «разблокируй телефон»).", 11, MUTED), -1, 2);
 
         EditText pinInput = new EditText(this);
-        pinInput.setHint("PIN (только цифры)");
+        pinInput.setHint("PIN (4–12 цифр)");
         pinInput.setHintTextColor(MUTED);
         pinInput.setTextColor(Color.WHITE);
         pinInput.setGravity(Gravity.CENTER);
@@ -1456,18 +1213,20 @@ public class MainActivity extends Activity {
             boolean next = !prefs.getBoolean("pin_unlock_enabled", false);
             prefs.edit().putBoolean("pin_unlock_enabled", next).apply();
             pinToggleBtn.setText(next ? "Разблокировка голосом: ВКЛ" : "Разблокировка голосом: ВЫКЛ");
-            pinStatus.setText("PIN сохранён в Keystore • " + (next ? "ВКЛ" : "ВЫКЛ"));
+            pinStatus.setText("PIN сохранён • " + (next ? "ВКЛ" : "ВЫКЛ"));
             pinStatus.setTextColor(next ? GREEN : ORANGE);
         });
-        add(box, button("Сохранить PIN локально", v -> {
+        add(box, button("Сохранить PIN и включить", v -> {
             String p = pinInput.getText().toString().trim();
             if (!p.matches("[0-9]{4,12}")) { toast("Введите от 4 до 12 цифр"); return; }
             try {
                 vault.saveSecret("unlock_pin", p);
+                prefs.edit().putBoolean("pin_unlock_enabled", true).apply();
                 pinInput.setText("");
-                boolean on = prefs.getBoolean("pin_unlock_enabled", false);
-                pinStatus.setText("PIN сохранён в Keystore • " + (on ? "ВКЛ" : "ВЫКЛ"));
-                toast("PIN зашифрован и сохранён локально");
+                pinToggleBtn.setText("Разблокировка голосом: ВКЛ");
+                pinStatus.setText("PIN сохранён • ВКЛ");
+                pinStatus.setTextColor(GREEN);
+                toast("PIN сохранён локально и включён");
             } catch (Exception e) {
                 toast("Не удалось сохранить PIN");
             }
@@ -1494,7 +1253,7 @@ public class MainActivity extends Activity {
             String cur = prefs.getString("stt_engine", "system");
             String next = "whisper".equals(cur) ? "system" : "whisper";
             if ("whisper".equals(next) && !WhisperEngine.isModelReady(this)) {
-                toast("Сначала скачайте модель Whisper base");
+                toast("Сначала скачайте модель Whisper");
                 return;
             }
             prefs.edit().putString("stt_engine", next).apply();
@@ -1534,11 +1293,11 @@ public class MainActivity extends Activity {
             spkStatus.setText(spkStatusSummary());
             toast("Голос удалён");
         }), -1, 6);
-        TextView simLbl = label(String.format(Locale.US, "Порог похожести: %.2f", prefs.getFloat("speaker_min_sim", 0.55f)), 13, MUTED);
+        TextView simLbl = label(String.format(Locale.US, "Порог похожести: %.2f", prefs.getFloat("speaker_min_sim", 0.50f)), 13, MUTED);
         add(box, simLbl, -1, 6);
         SeekBar simBar = new SeekBar(this);
         simBar.setMax(55);
-        simBar.setProgress(Math.round((prefs.getFloat("speaker_min_sim", 0.55f) - 0.30f) * 100));
+        simBar.setProgress(Math.round((prefs.getFloat("speaker_min_sim", 0.50f) - 0.30f) * 100));
         simBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
                 float val = 0.30f + p / 100f;
@@ -1561,28 +1320,9 @@ public class MainActivity extends Activity {
             muteMediaBtn.setText(next ? "Пауза активации при видео/музыке: ВКЛ" : "Пауза активации при видео/музыке: ВЫКЛ");
         });
         add(box, muteMediaBtn, -1, 6);
-        add(box, label("Чтобы чужие голоса из роликов не будили пульт — запишите голос выше или включите паузу при видео.", 11, MUTED), -1, 2);
 
-        add(box, label("ГОЛОС ОТВЕТА (TTS)", 15, CYAN), -1, 16);
-        Button gemTtsToggle = button(
-            GeminiTtsPlayer.isEnabled(this) ? "Живой голос Gemini: ВКЛ" : "Живой голос Gemini: ВЫКЛ",
-            null
-        );
-        gemTtsToggle.setOnClickListener(v -> {
-            boolean next = !GeminiTtsPlayer.isEnabled(this);
-            GeminiTtsPlayer.setEnabled(this, next);
-            gemTtsToggle.setText(next ? "Живой голос Gemini: ВКЛ" : "Живой голос Gemini: ВЫКЛ");
-            if (!next) GeminiTtsPlayer.stop();
-        });
-        add(box, gemTtsToggle, -1, 6);
-        Button gemVoiceBtn = button("Голос Gemini: " + GeminiTtsPlayer.getVoice(this), null);
-        gemVoiceBtn.setOnClickListener(v -> {
-            String nextVoice = GeminiTtsPlayer.cycleVoice(this);
-            gemVoiceBtn.setText("Голос Gemini: " + nextVoice);
-        });
-        add(box, gemVoiceBtn, -1, 6);
-        add(box, label("Использует ваш ключ Gemini. При ошибке сети или лимита автоматически переключается на системный голос.", 11, MUTED), -1, 2);
-        add(box, label("Скорость речи (системный TTS)", 13, MUTED), -1, 4);
+        add(box, label("ОЗВУЧКА ОТВЕТОВ (Системный TTS)", 15, CYAN), -1, 16);
+        add(box, label("Скорость речи", 13, MUTED), -1, 4);
         SeekBar speed = new SeekBar(this);
         speed.setMax(100);
         speed.setProgress(Math.round((prefs.getFloat("rate", 1.0f) - 0.5f) * 100));
@@ -1598,18 +1338,18 @@ public class MainActivity extends Activity {
                 .putFloat("pitch", 0.5f + pitch.getProgress() / 100f)
                 .apply();
             applyVoice();
-            speak("Привет. Голосовой пульт AsterDroid готов к работе.");
+            speak("Голосовой пульт AsterDroid готов к работе.");
         }), -1, 8);
 
         add(box, button("Забыть подключение", v ->
             new AlertDialog.Builder(this)
                 .setTitle("Удалить данные подключения?")
-                .setMessage("Токен будет удалён из памяти приложения.")
+                .setMessage("Токен AsterDroid будет удалён из памяти приложения.")
                 .setPositiveButton("Удалить", (d, w) -> { vault.clear(); check(); })
                 .setNegativeButton("Назад", null).show()
         ), -1, 10);
 
-        add(box, label("Голосовой мост • AsterDroid (127.0.0.1:8766)", 11, MUTED), -1, 10);
+        add(box, label("AsterDroid Voice • 127.0.0.1:8766", 11, MUTED), -1, 10);
 
         ScrollView sv = new ScrollView(this);
         sv.addView(box);
@@ -1667,7 +1407,6 @@ public class MainActivity extends Activity {
         destroyed = true;
         generation++;
         whisperCancel.set(true);
-        agentCancel.set(true);
         Bridge.abortActive();
         try {
             unregisterReceiver(wakeStatusReceiver);
@@ -1677,7 +1416,6 @@ public class MainActivity extends Activity {
         micHandler.removeCallbacksAndMessages(null);
         cancelMic();
         releaseRecognizer();
-        GeminiTtsPlayer.stop();
         if (tts != null) { tts.stop(); tts.shutdown(); }
         pool.shutdownNow();
         super.onDestroy();

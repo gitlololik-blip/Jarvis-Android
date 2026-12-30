@@ -3,9 +3,6 @@ package com.jarvis.voice;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
-import android.media.audiofx.AcousticEchoCanceler;
-import android.media.audiofx.AutomaticGainControl;
-import android.media.audiofx.NoiseSuppressor;
 import android.os.SystemClock;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -36,9 +33,6 @@ public class WhisperRecorder {
         );
         int bufSize = Math.max(8192, minBuf * 2);
         AudioRecord rec = null;
-        NoiseSuppressor ns = null;
-        AcousticEchoCanceler aec = null;
-        AutomaticGainControl agc = null;
         try {
             for (int src : new int[]{MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC}) {
                 try {
@@ -47,10 +41,6 @@ public class WhisperRecorder {
                         AudioFormat.ENCODING_PCM_16BIT, bufSize
                     );
                     if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
-                        int sid = candidate.getAudioSessionId();
-                        try { if (NoiseSuppressor.isAvailable()) { ns = NoiseSuppressor.create(sid); if (ns != null) ns.setEnabled(true); } } catch (Throwable ignored) {}
-                        try { if (AcousticEchoCanceler.isAvailable()) { aec = AcousticEchoCanceler.create(sid); if (aec != null) aec.setEnabled(true); } } catch (Throwable ignored) {}
-                        try { if (AutomaticGainControl.isAvailable()) { agc = AutomaticGainControl.create(sid); if (agc != null) agc.setEnabled(true); } } catch (Throwable ignored) {}
                         candidate.startRecording();
                         if (candidate.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
                             rec = candidate;
@@ -140,9 +130,6 @@ public class WhisperRecorder {
             }
             return new Result(out, pos, true);
         } finally {
-            if (ns != null) { try { ns.release(); } catch (Throwable ignored) {} }
-            if (aec != null) { try { aec.release(); } catch (Throwable ignored) {} }
-            if (agc != null) { try { agc.release(); } catch (Throwable ignored) {} }
             if (rec != null) {
                 try {
                     if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) rec.stop();

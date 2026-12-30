@@ -49,8 +49,7 @@ public class ChatMemory {
     }
 
     private static boolean isWelcomeBanner(String text) {
-        return text.startsWith("Голосовой пульт для AsterDroid")
-            || text.startsWith("Привет, сэр. Я Астер");
+        return text.startsWith("Голосовой пульт для AsterDroid");
     }
 
     /**
