@@ -268,6 +268,7 @@ public class WakeService extends Service {
                 catch (Exception e) { vosk = new Recognizer(model, (float) SAMPLE_RATE); }
                 try { if (spkModel != null) vosk.setSpeakerModel(spkModel); } catch (Exception ignored) {}
                 try { vosk.setWords(true); } catch (Exception ignored) {}
+                try { vosk.setPartialWords(true); } catch (Exception ignored) {}
 
                 setStatus(Settings.canDrawOverlays(this)
                     ? "Фон активен: жду «Астер»"
@@ -1064,7 +1065,6 @@ public class WakeService extends Service {
                         int sid = rec.getAudioSessionId();
                         try { if (android.media.audiofx.NoiseSuppressor.isAvailable()) { nsEffect = android.media.audiofx.NoiseSuppressor.create(sid); if (nsEffect != null) nsEffect.setEnabled(true); } } catch (Throwable ignored) {}
                         try { if (android.media.audiofx.AcousticEchoCanceler.isAvailable()) { aecEffect = android.media.audiofx.AcousticEchoCanceler.create(sid); if (aecEffect != null) aecEffect.setEnabled(true); } } catch (Throwable ignored) {}
-                        try { if (android.media.audiofx.AutomaticGainControl.isAvailable()) { agcEffect = android.media.audiofx.AutomaticGainControl.create(sid); if (agcEffect != null) agcEffect.setEnabled(true); } } catch (Throwable ignored) {}
                         rec.startRecording();
                         if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
                             audioRecord = rec;
@@ -1101,22 +1101,35 @@ public class WakeService extends Service {
 
     private boolean matchesPartialWake(String partialJson) {
         if (partialJson == null || partialJson.isEmpty()) return false;
-        // Skip partial trigger if speaker lock is enabled (partial JSON lacks speaker embedding)
+        AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+        if (am != null && am.isMusicActive()) return false;
         if (prefs.getBoolean("speaker_lock", false) && (ownerVec != null || SpeakerAuth.load(this) != null)) {
             return false;
         }
         try {
-            String p = CommandRouter.norm(new JSONObject(partialJson).optString("partial", ""));
-            if (p.isEmpty()) return false;
-            String[] words = p.split("\\s+");
-            for (String w : words) {
-                for (String target : WAKE_WORDS) {
-                    if (w.equals(target)) {
-                        lastWakeDbg = w + " (partial)";
-                        setStatus("Слышал: " + lastWakeDbg + " ✓");
-                        return true;
-                    }
+            JSONObject obj = new JSONObject(partialJson);
+            JSONArray pr = obj.optJSONArray("partial_result");
+            if (pr == null || pr.length() == 0 || pr.length() > 3) return false;
+            int realWords = 0;
+            boolean candidateHit = false;
+            String hitWord = "";
+            for (int i = 0; i < pr.length(); i++) {
+                JSONObject w = pr.getJSONObject(i);
+                String word = CommandRouter.norm(w.optString("word", ""));
+                if (word.isEmpty() || "[unk]".equals(word)) continue;
+                realWords++;
+                double conf = w.optDouble("conf", 0.0);
+                double dur = w.optDouble("end", 0.0) - w.optDouble("start", 0.0);
+                if (("астер".equals(word) || "джарвис".equals(word) || "астра".equals(word))
+                    && conf >= 0.84 && dur >= 0.24 && dur <= 1.20) {
+                    candidateHit = true;
+                    hitWord = String.format(Locale.US, "%s (%.2f, %.2fs)", word, conf, dur);
                 }
+            }
+            if (candidateHit && realWords <= 2) {
+                lastWakeDbg = hitWord;
+                setStatus("Слышал: " + hitWord + " ✓");
+                return true;
             }
         } catch (Exception ignored) {}
         return false;
@@ -1127,9 +1140,12 @@ public class WakeService extends Service {
         try {
             JSONObject obj = new JSONObject(json);
             JSONArray arr = obj.optJSONArray("result");
-            if (arr == null || arr.length() == 0 || arr.length() > 12) return false;
+            if (arr == null || arr.length() == 0 || arr.length() > 8) return false;
             AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
             boolean media = am != null && am.isMusicActive();
+            if (media && prefs.getBoolean("mute_on_media", false)) return false;
+
+            int realWords = 0;
             boolean hit = false;
             String bestDbg = "";
             for (int i = 0; i < arr.length(); i++) {
@@ -1138,18 +1154,23 @@ public class WakeService extends Service {
                 double conf = w.optDouble("conf", 0.0);
                 double dur = w.optDouble("end", 0.0) - w.optDouble("start", 0.0);
                 if (!word.isEmpty() && !"[unk]".equals(word)) {
+                    realWords++;
                     bestDbg = String.format(Locale.US, "%s (%.2f, %.2fs)", word, conf, dur);
                 }
-                for (String target : WAKE_WORDS) {
-                    double minConf = "астор".equals(target) ? (media ? 0.62 : 0.68) : (media ? 0.55 : 0.58);
-                    double maxDur = "астр".equals(target) ? 1.25 : 1.40;
-                    if (word.equals(target) && conf >= minConf && dur >= 0.16 && dur <= maxDur) {
-                        hit = true;
-                        break;
-                    }
+                double minConf;
+                if ("астор".equals(word)) minConf = media ? 0.86 : 0.74;
+                else if ("астр".equals(word)) minConf = media ? 0.88 : 0.78;
+                else if ("астра".equals(word)) minConf = media ? 0.82 : 0.70;
+                else if ("астер".equals(word)) minConf = media ? 0.78 : 0.64;
+                else if ("джарвис".equals(word)) minConf = media ? 0.74 : 0.62;
+                else continue;
+
+                double maxDur = "астр".equals(word) ? 1.15 : 1.25;
+                if (conf >= minConf && dur >= 0.22 && dur <= maxDur) {
+                    hit = true;
                 }
-                if (hit) break;
             }
+            if (realWords == 0 || realWords > 3) hit = false;
             if (!bestDbg.isEmpty()) {
                 lastWakeDbg = bestDbg;
                 setStatus("Слышал: " + bestDbg + (hit ? " ✓" : ""));
@@ -1166,6 +1187,7 @@ public class WakeService extends Service {
                     }
                     double sim = SpeakerAuth.cosine(owner, cur);
                     double minSim = prefs.getFloat("speaker_min_sim", 0.55f);
+                    if (media) minSim = Math.max(minSim, 0.58);
                     boolean pass = sim >= minSim;
                     lastSpkInfo = String.format(Locale.US, "%.2f (%s)", sim, pass ? "принят" : "чужой");
                     return pass;

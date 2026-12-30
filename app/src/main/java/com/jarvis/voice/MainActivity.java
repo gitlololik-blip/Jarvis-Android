@@ -212,7 +212,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTERDROID VOICE  v0.12.0");
+        title.setText("ASTERDROID VOICE  v0.12.1");
         title.setTextSize(17);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
@@ -1549,6 +1549,19 @@ public class MainActivity extends Activity {
             @Override public void onStopTrackingTouch(SeekBar sb) {}
         });
         add(box, simBar, -1, 4);
+        Button muteMediaBtn = button(
+            prefs.getBoolean("mute_on_media", false)
+                ? "Пауза активации при видео/музыке: ВКЛ"
+                : "Пауза активации при видео/музыке: ВЫКЛ",
+            null
+        );
+        muteMediaBtn.setOnClickListener(v -> {
+            boolean next = !prefs.getBoolean("mute_on_media", false);
+            prefs.edit().putBoolean("mute_on_media", next).apply();
+            muteMediaBtn.setText(next ? "Пауза активации при видео/музыке: ВКЛ" : "Пауза активации при видео/музыке: ВЫКЛ");
+        });
+        add(box, muteMediaBtn, -1, 6);
+        add(box, label("Чтобы чужие голоса из роликов не будили пульт — запишите голос выше или включите паузу при видео.", 11, MUTED), -1, 2);
 
         add(box, label("ГОЛОС ОТВЕТА (TTS)", 15, CYAN), -1, 16);
         Button gemTtsToggle = button(
