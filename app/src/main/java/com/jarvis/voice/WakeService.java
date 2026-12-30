@@ -44,7 +44,7 @@ public class WakeService extends Service {
         "\"каста\",\"тестер\",\"постер\",\"тостер\",\"сестра\",\"остров\",\"острый\",\"альтер\",\"аспект\"," +
         "\"стас\",\"старт\",\"стать\",\"стоп\",\"стол\",\"остап\",\"антон\",\"артур\"," +
         "\"быстро\",\"просто\",\"после\",\"сейчас\",\"история\",\"система\",\"если\",\"только\",\"это\",\"здесь\",\"что\",\"как\",\"[unk]\"]";
-    private static final String[] WAKE_WORDS = {"астер", "астр", "астор", "джарвис"};
+    private static final String[] WAKE_WORDS = {"астер", "астр", "астор", "астра", "джарвис"};
 
     public static volatile boolean running = false;
     public static volatile String statusText = "Фон выключен";
@@ -920,19 +920,52 @@ public class WakeService extends Service {
                     return;
                 }
                 JSONObject h = Bridge.health();
-                if (!Bridge.textOnly(h) || !Bridge.auth(token)) {
+                if (!Bridge.compatibleMode(h) || !Bridge.auth(token)) {
                     finishAiBg(cur, "Проверьте сервер AsterDroid и сопряжение.", false);
                     return;
                 }
-                if (cur != aiGen || !dialogMode) return;
-                Bridge.Reply acc = Bridge.request("POST", "/cmd", token, toSend, false);
-                if (acc.code != 200 || !acc.job.matches("[A-Za-z0-9_-]{1,128}")) {
-                    finishAiBg(cur, "Сервер занят или отклонил запрос.", false);
+                if (h.optBoolean("busy", false)) {
+                    finishAiBg(cur, "AsterDroid сейчас занят прошлой задачей.", false);
                     return;
                 }
+                if (cur != aiGen || !dialogMode) return;
+
+                // Fast single-request /voice endpoint (falls back to /cmd + /result on 404/405)
+                Bridge.Reply vr = Bridge.voice(token, prompt);
+                if (cur != aiGen || !dialogMode) return;
+                if (vr.code == 401) {
+                    finishAiBg(cur, "Авторизация отклонена. Проверьте сопряжение.", false);
+                    return;
+                }
+                if (vr.code == 200 && !vr.body.trim().isEmpty()) {
+                    if ("cancelled".equals(vr.status)) {
+                        finishAiBg(cur, "Отменено.", false);
+                    } else if ("error".equals(vr.status)) {
+                        finishAiBg(cur, "Ошибка AsterDroid.", false);
+                    } else {
+                        finishAiBg(cur, ChatMemory.cleanAiReply(vr.body), true);
+                    }
+                    return;
+                }
+
+                String jobId = "";
+                if (vr.code == 202 && vr.job.matches("[A-Za-z0-9_-]{1,128}")) {
+                    jobId = vr.job;
+                } else if (vr.code == 404 || vr.code == 405) {
+                    Bridge.Reply acc = Bridge.request("POST", "/cmd", token, toSend, false);
+                    if (acc.code != 200 || !acc.job.matches("[A-Za-z0-9_-]{1,128}")) {
+                        finishAiBg(cur, "Сервер занят или отклонил запрос.", false);
+                        return;
+                    }
+                    jobId = acc.job;
+                } else {
+                    finishAiBg(cur, "Сервер занят или вернул HTTP " + vr.code, false);
+                    return;
+                }
+
                 long deadline = SystemClock.elapsedRealtime() + 180000L;
                 while (cur == aiGen && dialogMode && SystemClock.elapsedRealtime() < deadline) {
-                    Bridge.Reply r = Bridge.request("GET", "/result?id=" + acc.job + "&wait=8", token, null, false);
+                    Bridge.Reply r = Bridge.request("GET", "/result?id=" + jobId + "&wait=8", token, null, false);
                     if (r.code == 202 || r.code == 204) { sleepQuiet(250); continue; }
                     if (r.code == 200 && "done".equals(r.status) && !r.body.trim().isEmpty()) {
                         finishAiBg(cur, ChatMemory.cleanAiReply(r.body), true);

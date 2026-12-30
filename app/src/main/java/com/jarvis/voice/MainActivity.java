@@ -206,7 +206,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTER  v0.10.0");
+        title.setText("ASTER  v0.11.0");
         title.setTextSize(18);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
@@ -973,11 +973,12 @@ public class MainActivity extends Activity {
         pool.execute(() -> {
             try {
                 JSONObject h = Bridge.health();
-                if (!Bridge.textOnly(h)) { ui(() -> link("Проверьте режим сервера", ORANGE)); return; }
+                if (!Bridge.compatibleMode(h)) { ui(() -> link("Проверьте режим сервера (не yolo)", ORANGE)); return; }
                 String token = vault.read();
                 if (token.isEmpty()) { ui(() -> link("Сервер доступен • Нужно сопряжение", ORANGE)); return; }
                 boolean ok = Bridge.auth(token);
-                ui(() -> link(ok ? "ASTER ONLINE • Текстовый режим" : "Нужно повторное сопряжение", ok ? GREEN : ORANGE));
+                String lbl = Bridge.modeLabel(h);
+                ui(() -> link(ok ? lbl : "Нужно повторное сопряжение", ok ? GREEN : ORANGE));
             } catch (Exception e) {
                 ui(() -> link("Нет связи с AsterDroid", RED));
             }
@@ -991,7 +992,7 @@ public class MainActivity extends Activity {
             try {
                 JSONObject h = Bridge.health();
                 JSONObject pairing = h.optJSONObject("pairing");
-                if (!Bridge.textOnly(h) || pairing == null || !pairing.optBoolean("supported", false)) {
+                if (!Bridge.compatibleMode(h) || pairing == null || !pairing.optBoolean("supported", false)) {
                     ui(() -> link("Несовместимый режим сервера", RED));
                     return;
                 }
@@ -1009,7 +1010,8 @@ public class MainActivity extends Activity {
                 if (!result.optBoolean("ok", false) || !token.matches("[A-Za-z0-9_-]{32,128}")) throw new Exception();
                 vault.save(token);
                 if (!Bridge.auth(token)) throw new Exception();
-                ui(() -> { link("ASTER ONLINE • Текстовый режим", GREEN); addBotMessageAndSpeak("Связь с AsterDroid установлена, сэр."); });
+                String lbl = Bridge.modeLabel(h);
+                ui(() -> { link(lbl, GREEN); addBotMessageAndSpeak("Связь с AsterDroid установлена, сэр."); });
             } catch (Exception e) {
                 ui(() -> { link("Ошибка сопряжения", RED); toast("Проверьте сервер и авторизацию"); });
             }
@@ -1049,19 +1051,42 @@ public class MainActivity extends Activity {
                 String token = vault.read();
                 if (token.isEmpty()) { finish(current, "Сначала подключите AsterDroid в ⚙ Настройках.", false); return; }
                 JSONObject h = Bridge.health();
-                if (!Bridge.textOnly(h)) { finish(current, "Сервер не в проверенном текстовом режиме.", false); return; }
+                if (!Bridge.compatibleMode(h)) { finish(current, "Режим сервера не поддерживается (ожидается plan или auto).", false); return; }
                 if (!Bridge.auth(token)) { finish(current, "Авторизация отклонена. Проверьте сопряжение.", false); return; }
+                if (h.optBoolean("busy", false)) { finish(current, "AsterDroid сейчас занят прошлой задачей.", false); return; }
                 if (stopRequested) { finish(current, "Запрос не отправлен.", false); return; }
                 posted = true;
-                Bridge.Reply accepted = Bridge.request("POST", "/cmd", token, toSend, false);
-                if (accepted.code == 401) { finish(current, "Сервер отклонил авторизацию.", false); return; }
-                if (accepted.code == 413) { finish(current, "Запрос слишком длинный.", false); return; }
-                if (accepted.code != 200 || !accepted.job.matches("[A-Za-z0-9_-]{1,128}")) {
-                    finish(current, "Сервер занят или не выдал номер задания.", false);
+
+                // Fast single-request /voice endpoint (falls back to /cmd + /result on 404/405)
+                Bridge.Reply vr = Bridge.voice(token, raw);
+                if (current != generation) return;
+                if (vr.code == 401) { finish(current, "Сервер отклонил авторизацию.", false); return; }
+                if (vr.code == 413) { finish(current, "Запрос слишком длинный.", false); return; }
+                if (vr.code == 200 && !vr.body.trim().isEmpty()) {
+                    if ("cancelled".equals(vr.status)) { finish(current, "Задание отменено, сэр.", true); return; }
+                    if ("error".equals(vr.status)) { finish(current, "Ошибка AsterDroid. Проверьте модель и лимиты.", false); return; }
+                    finish(current, ChatMemory.cleanAiReply(vr.body), true);
                     return;
                 }
-                job = accepted.job;
-                final String id = job;
+
+                String id;
+                if (vr.code == 202 && vr.job.matches("[A-Za-z0-9_-]{1,128}")) {
+                    id = vr.job;
+                } else if (vr.code == 404 || vr.code == 405) {
+                    Bridge.Reply accepted = Bridge.request("POST", "/cmd", token, toSend, false);
+                    if (accepted.code == 401) { finish(current, "Сервер отклонил авторизацию.", false); return; }
+                    if (accepted.code == 413) { finish(current, "Запрос слишком длинный.", false); return; }
+                    if (accepted.code != 200 || !accepted.job.matches("[A-Za-z0-9_-]{1,128}")) {
+                        finish(current, "Сервер занят или не выдал номер задания.", false);
+                        return;
+                    }
+                    id = accepted.job;
+                } else {
+                    finish(current, "Сервер занят или вернул HTTP " + vr.code, false);
+                    return;
+                }
+
+                job = id;
                 if (stopRequested) sendCancel(current, id);
 
                 long deadline = SystemClock.elapsedRealtime() + 330000L;

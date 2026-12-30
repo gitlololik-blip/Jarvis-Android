@@ -28,6 +28,17 @@ public class Bridge {
         String body,
         boolean json
     ) throws Exception {
+        return request(method, path, token, body, json, 15000);
+    }
+
+    public static Reply request(
+        String method,
+        String path,
+        String token,
+        String body,
+        boolean json,
+        int readTimeoutMs
+    ) throws Exception {
         HttpURLConnection c = (HttpURLConnection)
             new URL(BASE + path).openConnection(Proxy.NO_PROXY);
 
@@ -35,7 +46,7 @@ public class Bridge {
             c.setInstanceFollowRedirects(false);
             c.setUseCaches(false);
             c.setConnectTimeout(3500);
-            c.setReadTimeout(15000);
+            c.setReadTimeout(readTimeoutMs);
             c.setRequestMethod(method);
             c.setRequestProperty("Connection", "close");
 
@@ -96,12 +107,41 @@ public class Bridge {
         return o;
     }
 
-    public static boolean textOnly(JSONObject h) {
+    /**
+     * Accepts AsterDroid server in safe "plan" mode OR "auto" mode (with tools enabled,
+     * where destructive actions require confirmation). Explicitly rejects "yolo".
+     */
+    public static boolean compatibleMode(JSONObject h) {
+        if (h == null || !h.optBoolean("ok", false)) return false;
         JSONObject tools = h.optJSONObject("tools");
-        return tools != null
-            && Boolean.FALSE.equals(tools.opt("enabled"))
-            && Boolean.FALSE.equals(tools.opt("mcp"))
-            && "plan".equals(tools.optString("mode", h.optString("mode")));
+        String mode = tools != null
+            ? tools.optString("mode", h.optString("mode", ""))
+            : h.optString("mode", "");
+        return "plan".equals(mode) || "auto".equals(mode);
+    }
+
+    public static boolean textOnly(JSONObject h) {
+        return compatibleMode(h);
+    }
+
+    public static String modeLabel(JSONObject h) {
+        if (h == null) return "ASTER ONLINE";
+        JSONObject tools = h.optJSONObject("tools");
+        boolean enabled = tools != null && tools.optBoolean("enabled", false);
+        String mode = tools != null
+            ? tools.optString("mode", h.optString("mode", ""))
+            : h.optString("mode", "");
+        if (enabled && "auto".equals(mode)) {
+            return "ASTER ONLINE • AUTO (инструменты)";
+        }
+        if ("plan".equals(mode)) {
+            return "ASTER ONLINE • Текстовый режим";
+        }
+        return "ASTER ONLINE • " + mode;
+    }
+
+    public static Reply voice(String token, String text) throws Exception {
+        return request("POST", "/voice", token, text, false, 130000);
     }
 
     public static boolean auth(String token) throws Exception {
