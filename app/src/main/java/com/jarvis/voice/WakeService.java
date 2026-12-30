@@ -57,7 +57,7 @@ public class WakeService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean stopping = new AtomicBoolean(false);
     private final Object micLock = new Object();
-    private final ExecutorService pool = Executors.newSingleThreadExecutor();
+    private final ExecutorService pool = Executors.newCachedThreadPool();
 
     private Thread worker;
     private Model model;
@@ -66,9 +66,8 @@ public class WakeService extends Service {
     private Recognizer vosk;
     private AudioRecord audioRecord;
     private android.media.audiofx.NoiseSuppressor nsEffect;
-    private android.media.audiofx.AcousticEchoCanceler aecEffect;
-    private android.media.audiofx.AutomaticGainControl agcEffect;
     private long lastPartialWakeCheckMs = 0L;
+    private String lastPartialCandidate = "";
     private WindowManager wm;
     private TextView orb, panelTitle, panelBody;
     private LinearLayout panel;
@@ -80,9 +79,11 @@ public class WakeService extends Service {
     private PowerManager.WakeLock dialogWakeLock;
 
     private volatile boolean ttsReady, dialogMode, srListening, srPending, aiBusy;
-    private volatile boolean awaitingCmd, lastReplyWasQuestion;
+    private volatile boolean awaitingCmd, lastReplyWasQuestion, srReadyReceived, forceCloseAfterSpeak;
     private volatile int speechId, srSession, srRetries, silentRetries, aiGen;
-    private volatile int nextMicDelay = 350;
+    private volatile int nextMicDelay = 300;
+    private volatile long dialogStartedMs = 0L, dialogActivityMs = 0L, micPausedSinceMs = 0L;
+    private volatile Runnable ttsTimeoutTask;
     private volatile AtomicBoolean bgWhisperCancel = new AtomicBoolean(false);
     private volatile AtomicBoolean bgAgentCancel = new AtomicBoolean(false);
     private volatile String partialLaunchedKey = "";
@@ -93,6 +94,7 @@ public class WakeService extends Service {
         micPaused = true;
         WakeService s = instance;
         if (s == null) return;
+        s.micPausedSinceMs = SystemClock.uptimeMillis();
         s.endOverlayDialogInternal(false);
         s.forceStopAudio();
         long end = SystemClock.uptimeMillis() + 300;
@@ -105,7 +107,9 @@ public class WakeService extends Service {
     public static void resumeMic() {
         micPaused = false;
         WakeService s = instance;
-        if (s == null || s.dialogMode) return;
+        if (s == null) return;
+        s.micPausedSinceMs = 0L;
+        if (s.dialogMode) return;
         synchronized (s.micLock) { s.micLock.notifyAll(); }
         s.updateOrb(true, false);
     }
@@ -195,12 +199,23 @@ public class WakeService extends Service {
         });
     }
 
+    private void cancelTtsTimeout() {
+        if (ttsTimeoutTask != null) {
+            mainHandler.removeCallbacks(ttsTimeoutTask);
+            ttsTimeoutTask = null;
+        }
+    }
+
     private void onTtsDone(String id) {
         mainHandler.post(() -> {
             if (!id.equals("bg" + speechId) || stopping.get() || aiBusy) return;
-            boolean keepOpen = awaitingCmd
+            cancelTtsTimeout();
+            dialogActivityMs = SystemClock.uptimeMillis();
+            boolean forceClose = forceCloseAfterSpeak;
+            forceCloseAfterSpeak = false;
+            boolean keepOpen = !forceClose && (awaitingCmd
                 || lastReplyWasQuestion
-                || prefs.getBoolean("continuous_dialog", false);
+                || prefs.getBoolean("continuous_dialog", false));
             awaitingCmd = false;
             lastReplyWasQuestion = false;
             if (dialogMode && keepOpen && !MainActivity.inForeground) {
@@ -281,6 +296,24 @@ public class WakeService extends Service {
                     if (micPaused || dialogMode) {
                         closeAudio();
                         micActiveNow = false;
+                        lastPartialCandidate = "";
+                        long now = SystemClock.uptimeMillis();
+                        if (!dialogMode && micPaused && !MainActivity.inForeground
+                            && micPausedSinceMs > 0 && now - micPausedSinceMs > 4000L) {
+                            micPaused = false;
+                            micPausedSinceMs = 0L;
+                            continue;
+                        }
+                        if (dialogMode && dialogStartedMs > 0) {
+                            if (now - dialogStartedMs > 200000L) {
+                                dialogActivityMs = now;
+                                mainHandler.post(() -> endOverlayDialogInternal(true));
+                            } else if (!aiBusy && !srListening && !srPending && ttsTimeoutTask == null
+                                && dialogActivityMs > 0 && now - dialogActivityMs > 9000L) {
+                                dialogActivityMs = now;
+                                mainHandler.post(() -> endOverlayDialogInternal(true));
+                            }
+                        }
                         synchronized (micLock) {
                             if (!stopping.get() && (micPaused || dialogMode)) {
                                 try { micLock.wait(500); } catch (InterruptedException ignored) {}
@@ -311,6 +344,7 @@ public class WakeService extends Service {
                     try {
                         if (vosk.acceptWaveForm(buf, read)) {
                             String json = vosk.getResult();
+                            lastPartialCandidate = "";
                             if (matchesStrictWake(json)) {
                                 vosk.reset();
                                 onWakeDetected();
@@ -321,12 +355,14 @@ public class WakeService extends Service {
                                 lastPartialWakeCheckMs = nowMs;
                                 String partial = vosk.getPartialResult();
                                 if (matchesPartialWake(partial)) {
+                                    lastPartialCandidate = "";
                                     vosk.reset();
                                     onWakeDetected();
                                 }
                             }
                         }
                     } catch (Exception e) {
+                        lastPartialCandidate = "";
                         sleepQuiet(100);
                     }
                 }
@@ -347,7 +383,9 @@ public class WakeService extends Service {
         long now = SystemClock.uptimeMillis();
         if (now - lastWakeMs < 2000) return;
         lastWakeMs = now;
+        lastPartialCandidate = "";
         micPaused = true;
+        micPausedSinceMs = now;
         closeAudio();
         micActiveNow = false;
         playFeedback();
@@ -365,12 +403,19 @@ public class WakeService extends Service {
     private void startOverlayDialog() {
         if (stopping.get() || !running || MainActivity.inForeground) return;
         boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
+        long now = SystemClock.uptimeMillis();
         dialogMode = true;
+        dialogStartedMs = now;
+        dialogActivityMs = now;
+        micPausedSinceMs = 0L;
+        lastPartialCandidate = "";
         srRetries = 0;
         silentRetries = 0;
         aiBusy = false;
         awaitingCmd = false;
         lastReplyWasQuestion = false;
+        forceCloseAfterSpeak = false;
+        cancelTtsTimeout();
         acquireDialogLock(180000L);
         if (tts != null) {
             tts.setSpeechRate(prefs.getFloat("rate", 1.0f));
@@ -391,9 +436,13 @@ public class WakeService extends Service {
 
     private void endOverlayDialogInternal(boolean resumeVosk) {
         dialogMode = false;
+        dialogStartedMs = 0L;
+        dialogActivityMs = 0L;
+        lastPartialCandidate = "";
         aiBusy = false;
         awaitingCmd = false;
         lastReplyWasQuestion = false;
+        forceCloseAfterSpeak = false;
         aiGen++;
         speechId++;
         srSession++;
@@ -403,17 +452,21 @@ public class WakeService extends Service {
         Bridge.abortActive();
         boolean was = srListening;
         srListening = false;
+        cancelTtsTimeout();
         releaseDialogLock();
         mainHandler.post(() -> {
+            cancelTtsTimeout();
             GeminiTtsPlayer.stop();
             if (tts != null) { try { tts.stop(); } catch (Exception ignored) {} }
             if (was && sr != null) { try { sr.cancel(); } catch (Exception ignored) {} }
+            releaseSr();
             hidePanel();
             if (resumeVosk && running && !stopping.get()) {
                 updateNotification("Слушаю «Астер» для AsterDroid");
                 mainHandler.postDelayed(() -> {
                     if (running && !stopping.get() && !dialogMode && !MainActivity.inForeground) {
                         micPaused = false;
+                        micPausedSinceMs = 0L;
                         synchronized (micLock) { micLock.notifyAll(); }
                         updateOrb(true, false);
                     }
@@ -425,10 +478,23 @@ public class WakeService extends Service {
     private void speakBg(String text) {
         boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
         if (!isLocked()) setPanel(bridge ? "AsterDroid" : "Aster", text);
+        dialogActivityMs = SystemClock.uptimeMillis();
+        cancelTtsTimeout();
         final int curSpeech = ++speechId;
         if (text != null && text.trim().length() >= 18 && GeminiTtsPlayer.shouldUse(this, vault)) {
+            long timeoutMs = Math.max(8000L, Math.min(30000L, text.length() * 110L + 4000L));
+            Runnable gemTimeout = () -> {
+                if (curSpeech == speechId && dialogMode && !stopping.get()) {
+                    GeminiTtsPlayer.stop();
+                    onTtsDone("bg" + curSpeech);
+                }
+            };
+            ttsTimeoutTask = gemTimeout;
+            mainHandler.postDelayed(gemTimeout, timeoutMs);
             GeminiTtsPlayer.speakAsync(this, vault, text, new GeminiTtsPlayer.Callback() {
-                @Override public void onStarted() {}
+                @Override public void onStarted() {
+                    dialogActivityMs = SystemClock.uptimeMillis();
+                }
                 @Override public void onDone() {
                     if (curSpeech == speechId) onTtsDone("bg" + curSpeech);
                 }
@@ -443,9 +509,13 @@ public class WakeService extends Service {
     }
 
     private void speakBgSystem(int curSpeech, String text) {
-        if (curSpeech != speechId) return;
+        if (curSpeech != speechId || !dialogMode || stopping.get()) return;
+        cancelTtsTimeout();
+        dialogActivityMs = SystemClock.uptimeMillis();
         if (!ttsReady || tts == null) {
-            boolean keepOpen = awaitingCmd || lastReplyWasQuestion || prefs.getBoolean("continuous_dialog", false);
+            boolean forceClose = forceCloseAfterSpeak;
+            forceCloseAfterSpeak = false;
+            boolean keepOpen = !forceClose && (awaitingCmd || lastReplyWasQuestion || prefs.getBoolean("continuous_dialog", false));
             awaitingCmd = false;
             lastReplyWasQuestion = false;
             if (dialogMode && keepOpen && !MainActivity.inForeground && !aiBusy) scheduleBgMic(300);
@@ -454,7 +524,12 @@ public class WakeService extends Service {
         }
         int limit = Math.min(3500, TextToSpeech.getMaxSpeechInputLength());
         String spoken = text.length() > limit ? text.substring(0, limit) : text;
+        long timeoutMs = Math.max(4000L, Math.min(25000L, spoken.length() * 95L + 2500L));
+        Runnable task = () -> onTtsDone("bg" + curSpeech);
+        ttsTimeoutTask = task;
+        mainHandler.postDelayed(task, timeoutMs);
         if (tts.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "bg" + curSpeech) == TextToSpeech.ERROR) {
+            cancelTtsTimeout();
             awaitingCmd = false;
             lastReplyWasQuestion = false;
             endOverlayDialogInternal(true);
@@ -493,6 +568,7 @@ public class WakeService extends Service {
 
     private void startBgSr(final int session) {
         if (session != srSession || srListening || !dialogMode || stopping.get()) return;
+        dialogActivityMs = SystemClock.uptimeMillis();
         if (WhisperEngine.useWhisper(this)) {
             startBgWhisper(session);
             return;
@@ -501,19 +577,35 @@ public class WakeService extends Service {
             showPanelError("Распознавание речи недоступно");
             return;
         }
+        final boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
         try {
-            if (sr == null) sr = SpeechRecognizer.createSpeechRecognizer(this);
+            releaseSr();
+            sr = SpeechRecognizer.createSpeechRecognizer(this);
             final SpeechRecognizer cur = sr;
             cur.setRecognitionListener(new RecognitionListener() {
                 private boolean ok() { return session == srSession && cur == sr && srListening && dialogMode && !stopping.get(); }
-                @Override public void onReadyForSpeech(Bundle b) { if (ok() && !isLocked()) setPanel("Слушаю, сэр", "Говорите…"); }
-                @Override public void onBeginningOfSpeech() { if (ok() && !isLocked()) setPanel("Слушаю…", ""); }
+                @Override public void onReadyForSpeech(Bundle b) {
+                    if (!ok()) return;
+                    srReadyReceived = true;
+                    dialogActivityMs = SystemClock.uptimeMillis();
+                    if (!isLocked()) setPanel(bridge ? "AsterDroid" : "Aster", "Говорите…");
+                }
+                @Override public void onBeginningOfSpeech() {
+                    if (!ok()) return;
+                    dialogActivityMs = SystemClock.uptimeMillis();
+                    if (!isLocked()) setPanel("Слушаю…", "");
+                }
                 @Override public void onRmsChanged(float rms) {}
                 @Override public void onBufferReceived(byte[] b) {}
-                @Override public void onEndOfSpeech() { if (ok() && !isLocked()) setPanel("Распознаю…", ""); }
+                @Override public void onEndOfSpeech() {
+                    if (!ok()) return;
+                    dialogActivityMs = SystemClock.uptimeMillis();
+                    if (!isLocked()) setPanel("Распознаю…", "");
+                }
                 @Override public void onError(int err) { if (ok()) onBgSrError(session, err); }
                 @Override public void onPartialResults(Bundle b) {
                     if (!ok()) return;
+                    dialogActivityMs = SystemClock.uptimeMillis();
                     ArrayList<String> l = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     if (l != null && !l.isEmpty()) {
                         String p = l.get(0);
@@ -524,7 +616,9 @@ public class WakeService extends Service {
                 @Override public void onResults(Bundle b) {
                     if (!ok()) return;
                     srListening = false; srPending = false; srSession++; srRetries = 0; silentRetries = 0;
+                    dialogActivityMs = SystemClock.uptimeMillis();
                     ArrayList<String> l = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    releaseSr();
                     if (l == null || l.isEmpty()) { scheduleBgMic(500); return; }
                     handleBgCommand(l.get(0));
                 }
@@ -537,13 +631,19 @@ public class WakeService extends Service {
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
             partialLaunchedKey = "";
             partialLaunchedPrefix = "";
+            srReadyReceived = false;
             srListening = true;
             cur.startListening(intent);
             mainHandler.postDelayed(() -> {
-                if (session == srSession && srListening && cur == sr && !stopping.get()) {
-                    releaseSr(); srListening = false; endOverlayDialogInternal(true);
+                if (session == srSession && srListening && !srReadyReceived && cur == sr && !stopping.get()) {
+                    onBgSrError(session, 5);
                 }
-            }, 25000);
+            }, 7000);
+            mainHandler.postDelayed(() -> {
+                if (session == srSession && srListening && cur == sr && !stopping.get()) {
+                    releaseSr(); srListening = false; srPending = false; endOverlayDialogInternal(true);
+                }
+            }, 14000);
         } catch (Exception e) {
             onBgSrError(session, 5);
         }
@@ -553,12 +653,14 @@ public class WakeService extends Service {
         final AtomicBoolean cancelFlag = new AtomicBoolean(false);
         bgWhisperCancel = cancelFlag;
         srListening = true;
+        dialogActivityMs = SystemClock.uptimeMillis();
         if (!isLocked()) setPanel("Слушаю (Whisper)…", "Говорите команду…");
         pool.execute(() -> {
             try {
                 WhisperRecorder.Result rec = WhisperRecorder.capture(cancelFlag, new WhisperRecorder.Callback() {
                     @Override public void onRms(float rms) {}
                     @Override public void onSpeechStart() {
+                        dialogActivityMs = SystemClock.uptimeMillis();
                         if (!cancelFlag.get() && session == srSession && dialogMode && !isLocked()) {
                             setPanel("Слушаю речь (Whisper)…", "");
                         }
@@ -570,6 +672,7 @@ public class WakeService extends Service {
                 }
                 if (!rec.heardSpeech || rec.pcm == null) {
                     srListening = false;
+                    dialogActivityMs = SystemClock.uptimeMillis();
                     mainHandler.post(() -> {
                         if (session != srSession || !dialogMode || stopping.get()) return;
                         if (silentRetries < 2) { silentRetries++; scheduleBgMic(500); }
@@ -577,6 +680,7 @@ public class WakeService extends Service {
                     });
                     return;
                 }
+                dialogActivityMs = SystemClock.uptimeMillis();
                 if (!isLocked()) setPanel("Распознаю (Whisper)…", "Обработка на телефоне…");
                 String text = WhisperEngine.transcribe(this, rec.pcm, rec.length);
                 if (cancelFlag.get() || session != srSession || !dialogMode || stopping.get()) {
@@ -584,6 +688,7 @@ public class WakeService extends Service {
                     return;
                 }
                 srListening = false; srPending = false; srSession++; srRetries = 0; silentRetries = 0;
+                dialogActivityMs = SystemClock.uptimeMillis();
                 final String finalText = text == null ? "" : text.trim();
                 mainHandler.post(() -> {
                     if (finalText.isEmpty()) {
@@ -594,6 +699,7 @@ public class WakeService extends Service {
                 });
             } catch (Throwable t) {
                 srListening = false;
+                dialogActivityMs = SystemClock.uptimeMillis();
                 mainHandler.post(() -> {
                     if (session == srSession && dialogMode && !stopping.get()) {
                         showPanelError("Whisper: " + (t.getMessage() == null ? "ошибка" : t.getMessage()));
@@ -605,13 +711,14 @@ public class WakeService extends Service {
 
     private void onBgSrError(int session, int err) {
         srListening = false; srPending = false; srSession++;
+        dialogActivityMs = SystemClock.uptimeMillis();
+        releaseSr();
         if ((err == 6 || err == 7) && dialogMode) {
             if (silentRetries < 1) { silentRetries++; scheduleBgMic(500); return; }
             endOverlayDialogInternal(true);
             return;
         }
         if ((err == 11 || err == 8 || err == 5 || err == 9 || err == 3) && dialogMode) {
-            releaseSr();
             if (WhisperEngine.nativeLoaded && WhisperEngine.isModelReady(this)) {
                 final int nextSess = ++srSession;
                 startBgWhisper(nextSess);
@@ -624,8 +731,10 @@ public class WakeService extends Service {
             }
         }
         if (isLocked()) {
+            awaitingCmd = false;
+            lastReplyWasQuestion = false;
+            forceCloseAfterSpeak = true;
             speakBg("Не удалось распознать речь при заблокированном экране.");
-            dialogMode = false;
             return;
         }
         showPanelError("Фон микрофона Google отклонён (ошибка " + err + "). Скачайте Whisper в ⚙.");
@@ -633,6 +742,7 @@ public class WakeService extends Service {
 
     private void showPanelError(String msg) {
         boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
+        dialogActivityMs = SystemClock.uptimeMillis();
         setPanel(bridge ? "AsterDroid" : "Aster", msg);
         if (!Settings.canDrawOverlays(this)) {
             Intent open = new Intent(this, MainActivity.class);
@@ -659,6 +769,7 @@ public class WakeService extends Service {
     }
 
     private void handleBgCommand(String raw) {
+        dialogActivityMs = SystemClock.uptimeMillis();
         String text = CommandRouter.stripWake(raw);
         boolean bridge = DirectAiClient.PROV_ASTERDROID.equals(DirectAiClient.getProvider(this));
         if (!isLocked()) setPanel("Вы сказали", raw);
@@ -692,7 +803,9 @@ public class WakeService extends Service {
                 endOverlayDialogInternal(true);
                 break;
             case STOP:
-                dialogMode = false;
+                awaitingCmd = false;
+                lastReplyWasQuestion = false;
+                forceCloseAfterSpeak = true;
                 speakBg(act.arg);
                 break;
             case SPEAK:
@@ -804,7 +917,9 @@ public class WakeService extends Service {
                     speakBg("Включите спец. возможности для Aster в настройках.");
                 } else {
                     boolean okLock = AsterAccessibilityService.lockScreen();
-                    dialogMode = false;
+                    awaitingCmd = false;
+                    lastReplyWasQuestion = false;
+                    forceCloseAfterSpeak = true;
                     if (okLock) speakBg("Выключаю экран.");
                     else speakBg("Не удалось выключить экран.");
                 }
@@ -865,15 +980,18 @@ public class WakeService extends Service {
             speakBg("Сначала разблокируйте телефон, сэр.");
             return;
         }
+        acquireDialogLock(180000L);
         final AtomicBoolean cancelFlag = new AtomicBoolean(false);
         bgAgentCancel = cancelFlag;
         aiBusy = true;
+        dialogActivityMs = SystemClock.uptimeMillis();
         final int cur = ++aiGen;
         ChatMemory.add(true, goal);
         notifyChatUpdated();
         setPanel("Агент", "Планирую…");
         pool.execute(() -> PhoneAgent.run(this, vault, goal, cancelFlag, new PhoneAgent.Listener() {
             @Override public void onStep(String status) {
+                dialogActivityMs = SystemClock.uptimeMillis();
                 if (cur == aiGen && !cancelFlag.get()) setPanel("Агент", status);
             }
             @Override public void onFinished(String message, boolean needsConfirm) {
@@ -961,6 +1079,7 @@ public class WakeService extends Service {
 
         acquireDialogLock(180000L);
         aiBusy = true;
+        dialogActivityMs = SystemClock.uptimeMillis();
         final int cur = ++aiGen;
         setPanel("AsterDroid выполняет…", prompt);
         pool.execute(() -> {
@@ -1016,6 +1135,7 @@ public class WakeService extends Service {
 
                 long deadline = SystemClock.elapsedRealtime() + 180000L;
                 while (cur == aiGen && dialogMode && SystemClock.elapsedRealtime() < deadline) {
+                    dialogActivityMs = SystemClock.uptimeMillis();
                     Bridge.Reply r = Bridge.request("GET", "/result?id=" + jobId + "&wait=8", token, null, false);
                     if (r.code == 202 || r.code == 204) { sleepQuiet(250); continue; }
                     if (r.code == 200 && "done".equals(r.status) && !r.body.trim().isEmpty()) {
@@ -1030,23 +1150,26 @@ public class WakeService extends Service {
                     return;
                 }
                 if (cur == aiGen) finishAiBg(cur, "Истекло время ожидания.", false);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 if (cur == aiGen && dialogMode) finishAiBg(cur, "Нет связи с AsterDroid.", false);
             }
         });
     }
 
     private void finishAiBg(int cur, String text, boolean saveToMemory) {
-        if (saveToMemory) {
-            ChatMemory.add(false, text);
+        final String msg = text == null ? "" : text;
+        if (saveToMemory && !msg.isEmpty()) {
+            ChatMemory.add(false, msg);
             notifyChatUpdated();
         }
         mainHandler.post(() -> {
             if (cur != aiGen) return;
             aiBusy = false;
-            lastReplyWasQuestion = saveToMemory && text != null && text.trim().endsWith("?");
+            dialogActivityMs = SystemClock.uptimeMillis();
+            lastReplyWasQuestion = saveToMemory && !msg.isEmpty() && msg.trim().endsWith("?");
             nextMicDelay = 300;
-            if (dialogMode && !MainActivity.inForeground && !stopping.get()) speakBg(text);
+            if (dialogMode && !MainActivity.inForeground && !stopping.get()) speakBg(msg);
+            else if (dialogMode) endOverlayDialogInternal(!MainActivity.inForeground);
         });
     }
 
@@ -1063,8 +1186,12 @@ public class WakeService extends Service {
                     AudioRecord rec = new AudioRecord(src, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
                     if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
                         int sid = rec.getAudioSessionId();
-                        try { if (android.media.audiofx.NoiseSuppressor.isAvailable()) { nsEffect = android.media.audiofx.NoiseSuppressor.create(sid); if (nsEffect != null) nsEffect.setEnabled(true); } } catch (Throwable ignored) {}
-                        try { if (android.media.audiofx.AcousticEchoCanceler.isAvailable()) { aecEffect = android.media.audiofx.AcousticEchoCanceler.create(sid); if (aecEffect != null) aecEffect.setEnabled(true); } } catch (Throwable ignored) {}
+                        try {
+                            if (android.media.audiofx.NoiseSuppressor.isAvailable()) {
+                                nsEffect = android.media.audiofx.NoiseSuppressor.create(sid);
+                                if (nsEffect != null) nsEffect.setEnabled(true);
+                            }
+                        } catch (Throwable ignored) {}
                         rec.startRecording();
                         if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
                             audioRecord = rec;
@@ -1084,8 +1211,6 @@ public class WakeService extends Service {
 
     private void closeAudioLocked() {
         if (nsEffect != null) { try { nsEffect.release(); } catch (Throwable ignored) {} nsEffect = null; }
-        if (aecEffect != null) { try { aecEffect.release(); } catch (Throwable ignored) {} aecEffect = null; }
-        if (agcEffect != null) { try { agcEffect.release(); } catch (Throwable ignored) {} agcEffect = null; }
         if (audioRecord != null) {
             try { if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) audioRecord.stop(); } catch (Exception ignored) {}
             try { audioRecord.release(); } catch (Exception ignored) {}
@@ -1100,38 +1225,55 @@ public class WakeService extends Service {
     }
 
     private boolean matchesPartialWake(String partialJson) {
-        if (partialJson == null || partialJson.isEmpty()) return false;
+        if (partialJson == null || partialJson.isEmpty()) {
+            lastPartialCandidate = "";
+            return false;
+        }
         AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-        if (am != null && am.isMusicActive()) return false;
-        if (prefs.getBoolean("speaker_lock", false) && (ownerVec != null || SpeakerAuth.load(this) != null)) {
+        if (am != null && am.isMusicActive()) {
+            lastPartialCandidate = "";
+            return false;
+        }
+        boolean speakerLockOn = prefs.getBoolean("speaker_lock", false)
+            && (ownerVec != null || SpeakerAuth.load(this) != null);
+        if (speakerLockOn) {
+            lastPartialCandidate = "";
             return false;
         }
         try {
             JSONObject obj = new JSONObject(partialJson);
             JSONArray pr = obj.optJSONArray("partial_result");
-            if (pr == null || pr.length() == 0 || pr.length() > 3) return false;
+            if (pr == null || pr.length() == 0 || pr.length() > 3) {
+                lastPartialCandidate = "";
+                return false;
+            }
             int realWords = 0;
-            boolean candidateHit = false;
-            String hitWord = "";
+            String candidate = "";
+            double candidateDur = 0.0;
             for (int i = 0; i < pr.length(); i++) {
                 JSONObject w = pr.getJSONObject(i);
                 String word = CommandRouter.norm(w.optString("word", ""));
                 if (word.isEmpty() || "[unk]".equals(word)) continue;
                 realWords++;
-                double conf = w.optDouble("conf", 0.0);
                 double dur = w.optDouble("end", 0.0) - w.optDouble("start", 0.0);
-                if (("астер".equals(word) || "джарвис".equals(word) || "астра".equals(word))
-                    && conf >= 0.84 && dur >= 0.24 && dur <= 1.20) {
-                    candidateHit = true;
-                    hitWord = String.format(Locale.US, "%s (%.2f, %.2fs)", word, conf, dur);
+                if (("астер".equals(word) || "астор".equals(word) || "астра".equals(word) || "джарвис".equals(word))
+                    && dur >= 0.20 && dur <= 1.25) {
+                    candidate = word;
+                    candidateDur = dur;
                 }
             }
-            if (candidateHit && realWords <= 2) {
-                lastWakeDbg = hitWord;
-                setStatus("Слышал: " + hitWord + " ✓");
-                return true;
+            if (realWords == 1 && !candidate.isEmpty()) {
+                if (candidate.equals(lastPartialCandidate)) {
+                    lastPartialCandidate = "";
+                    lastWakeDbg = String.format(Locale.US, "%s (partial, %.2fs)", candidate, candidateDur);
+                    setStatus("Слышал: " + lastWakeDbg + " ✓");
+                    return true;
+                }
+                lastPartialCandidate = candidate;
+                return false;
             }
         } catch (Exception ignored) {}
+        lastPartialCandidate = "";
         return false;
     }
 
@@ -1145,9 +1287,16 @@ public class WakeService extends Service {
             boolean media = am != null && am.isMusicActive();
             if (media && prefs.getBoolean("mute_on_media", false)) return false;
 
+            double[] owner = prefs.getBoolean("speaker_lock", false)
+                ? (ownerVec != null ? ownerVec : SpeakerAuth.load(this))
+                : null;
+            if (owner != null) ownerVec = owner;
+            boolean speakerLockOn = owner != null;
+
             int realWords = 0;
             boolean hit = false;
             String bestDbg = "";
+            String wakeDbg = "";
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject w = arr.getJSONObject(i);
                 String word = CommandRouter.norm(w.optString("word", ""));
@@ -1158,41 +1307,45 @@ public class WakeService extends Service {
                     bestDbg = String.format(Locale.US, "%s (%.2f, %.2fs)", word, conf, dur);
                 }
                 double minConf;
-                if ("астор".equals(word)) minConf = media ? 0.86 : 0.74;
-                else if ("астр".equals(word)) minConf = media ? 0.88 : 0.78;
-                else if ("астра".equals(word)) minConf = media ? 0.82 : 0.70;
-                else if ("астер".equals(word)) minConf = media ? 0.78 : 0.64;
-                else if ("джарвис".equals(word)) minConf = media ? 0.74 : 0.62;
+                if ("астер".equals(word)) minConf = media ? (speakerLockOn ? 0.58 : 0.66) : 0.50;
+                else if ("астра".equals(word)) minConf = media ? (speakerLockOn ? 0.62 : 0.72) : 0.54;
+                else if ("астор".equals(word)) minConf = media ? (speakerLockOn ? 0.64 : 0.74) : 0.56;
+                else if ("астр".equals(word)) minConf = media ? (speakerLockOn ? 0.68 : 0.76) : 0.60;
+                else if ("джарвис".equals(word)) minConf = media ? (speakerLockOn ? 0.60 : 0.64) : 0.52;
                 else continue;
 
-                double maxDur = "астр".equals(word) ? 1.15 : 1.25;
-                if (conf >= minConf && dur >= 0.22 && dur <= maxDur) {
+                wakeDbg = String.format(Locale.US, "%s (%.2f, %.2fs)", word, conf, dur);
+                double maxDur = "астр".equals(word) ? 1.15 : 1.30;
+                if (conf >= minConf && dur >= 0.17 && dur <= maxDur) {
                     hit = true;
                 }
             }
-            if (realWords == 0 || realWords > 3) hit = false;
-            if (!bestDbg.isEmpty()) {
-                lastWakeDbg = bestDbg;
-                setStatus("Слышал: " + bestDbg + (hit ? " ✓" : ""));
+            if (!wakeDbg.isEmpty()) bestDbg = wakeDbg;
+            int maxWords = (media && !speakerLockOn) ? 2 : 4;
+            if (realWords == 0 || realWords > maxWords) hit = false;
+            if (!bestDbg.isEmpty()) lastWakeDbg = bestDbg;
+            if (!hit) {
+                if (!bestDbg.isEmpty()) setStatus("Слышал: " + bestDbg);
+                return false;
             }
-            if (!hit) return false;
-            if (prefs.getBoolean("speaker_lock", false)) {
-                double[] owner = ownerVec != null ? ownerVec : SpeakerAuth.load(this);
-                if (owner != null) {
-                    ownerVec = owner;
-                    double[] cur = SpeakerAuth.extract(json);
-                    if (cur == null) {
-                        lastSpkInfo = "мало звука (кадров: " + SpeakerAuth.frames(json) + ")";
-                        return false;
-                    }
-                    double sim = SpeakerAuth.cosine(owner, cur);
-                    double minSim = prefs.getFloat("speaker_min_sim", 0.55f);
-                    if (media) minSim = Math.max(minSim, 0.58);
-                    boolean pass = sim >= minSim;
-                    lastSpkInfo = String.format(Locale.US, "%.2f (%s)", sim, pass ? "принят" : "чужой");
-                    return pass;
+            if (speakerLockOn) {
+                double[] cur = SpeakerAuth.extract(json);
+                if (cur == null) {
+                    lastSpkInfo = "мало звука (кадров: " + SpeakerAuth.frames(json) + ")";
+                    if (!bestDbg.isEmpty()) setStatus("Слышал: " + bestDbg + " (мало звука)");
+                    return false;
                 }
+                double sim = SpeakerAuth.cosine(owner, cur);
+                double minSim = prefs.getFloat("speaker_min_sim", 0.55f);
+                if (media) minSim = Math.max(minSim, 0.58);
+                boolean pass = sim >= minSim;
+                lastSpkInfo = String.format(Locale.US, "%.2f (%s)", sim, pass ? "принят" : "чужой");
+                if (!bestDbg.isEmpty()) {
+                    setStatus("Слышал: " + bestDbg + (pass ? " ✓" : String.format(Locale.US, " (чужой %.2f)", sim)));
+                }
+                return pass;
             }
+            if (!bestDbg.isEmpty()) setStatus("Слышал: " + bestDbg + " ✓");
             return true;
         } catch (Exception ignored) {}
         return false;

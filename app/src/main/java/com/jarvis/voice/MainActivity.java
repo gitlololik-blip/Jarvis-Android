@@ -212,7 +212,7 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ASTERDROID VOICE  v0.12.1");
+        title.setText("ASTERDROID VOICE  v0.12.2");
         title.setTextSize(17);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(CYAN);
